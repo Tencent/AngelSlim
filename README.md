@@ -365,7 +365,7 @@ For more details, please refer to the [Quick Start Documentation](https://angels
 AngelSlim provides a universal metadata-driven framework for vision token pruning and merging. You can quickly verify a compression strategy (e.g., **VisionZip**) with a smoke test:
 
 ```shell
-python tools/test_universal_pruning.py \
+python tools/test_token_pruning.py \
     --model_path "Qwen/Qwen2.5-VL-3B-Instruct" \
     --config "configs/qwen2_5_vl/pruning/visionzip_r0.9.yaml"
 ```
@@ -849,7 +849,7 @@ Other models such as Qwen2.5, and Seed-OSS have been evaluated on benchmarks lik
 We evaluated various vision token compression strategies on the **Qwen2.5-VL-3B-Instruct** model across multiple multimodal benchmarks. You can replicate these results using the following command:
 
 ```shell
-python tools/run_pruning_eval.py \
+python tools/run_token_pruning_evaluation.py \
     --model_path "Qwen/Qwen2.5-VL-3B-Instruct" \
     --configs "configs/qwen2_5_vl/pruning/visionzip_r0.9.yaml" \
     --tasks "textvqa" \
