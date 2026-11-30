@@ -365,7 +365,7 @@ python scripts/diffusion/run_diffusion.py \
 AngelSlim 提供了一套基于元数据驱动的通用视觉 Token 剪枝与合并框架。你可以通过以下 Smoke Test 快速验证压缩策略（如 **VisionZip**）：
 
 ```shell
-python tools/test_universal_pruning.py \
+python tools/test_token_pruning.py \
     --model_path "Qwen/Qwen2.5-VL-3B-Instruct" \
     --config "configs/qwen2_5_vl/pruning/visionzip_r0.9.yaml"
 ```
@@ -851,7 +851,7 @@ Qwen3-Omni系列模型的`BF16`、`FP8-Static`、`FP8-Dynamic`在`aime25`、`gpq
 我们在 **Qwen2.5-VL-3B-Instruct** 模型上评估了多种视觉 Token 压缩策略（剪枝与合并）。你可以使用以下指令复现评测结果：
 
 ```shell
-python tools/run_pruning_eval.py \
+python tools/run_token_pruning_evaluation.py \
     --model_path "Qwen/Qwen2.5-VL-3B-Instruct" \
     --configs "configs/qwen2_5_vl/pruning/visionzip_r0.9.yaml" \
     --tasks "textvqa" \
