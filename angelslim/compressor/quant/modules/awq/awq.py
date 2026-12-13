@@ -101,6 +101,7 @@ class AWQ:
             weight_bits=self.quant_bits,
             group_size=self.group_size,
             merge_samples=merge_samples,
+            zero_point=self.zero_point,
         )
         self.dtype = torch.bfloat16
         self.scales_dict = {}

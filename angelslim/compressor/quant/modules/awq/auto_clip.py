@@ -18,7 +18,13 @@ import torch
 import torch.nn as nn
 
 from .....utils import get_op_by_name, print_info
-from ...core import EMASampler, MultiStepSampler, fake_quant_dequant, mse_loss
+from ...core import (
+    EMASampler,
+    MultiStepSampler,
+    fake_quant_dequant,
+    mse_loss,
+    pseudo_quantize_tensor,
+)
 
 
 class AutoClip:
@@ -171,10 +177,16 @@ class AutoLayerClip:
         n_sample_token=1024,
         loss_function=mse_loss,
         merge_samples=True,
+        zero_point=True,
     ):
         """
         The implementation from AWQ(https://arxiv.org/pdf/2306.00978.pdf).
+
+        ``zero_point`` must match the quantizer AWQ applies after clipping
+        (``pseudo_quantize_tensor(..., zero_point=...)``) so the search
+        minimizes the error of the weights that are actually exported.
         """
+        self.zero_point = zero_point
         self.weight_bits = weight_bits
         self.weight_quant_method = weight_quant_method
         self.bnt = (1 << (weight_bits - 1)) - 1
@@ -214,6 +226,14 @@ class AutoLayerClip:
         print_info("[auto clip] end")
         return clip_list
 
+    def _quant_dequant_groups(self, w_groups):
+        """Fake-quantize ``[n, group_size]`` rows with the AWQ export quantizer."""
+        if self.zero_point:
+            return pseudo_quantize_tensor(
+                w_groups, w_bit=self.weight_bits, zero_point=True, q_group_size=-1
+            )
+        return fake_quant_dequant(w_groups, method="abs_max_channel_wise", bits=self.weight_bits)
+
     def _auto_clip_layer(self, w, inp, oc_batch_size=256):
         assert inp.dim() in [3, 4]
         inp = inp.permute(1, 0, 2).contiguous() if inp.dim() == 3 else inp.squeeze(0)
@@ -221,16 +241,14 @@ class AutoLayerClip:
         torch.cuda.empty_cache()
         # w           [co, ci]      -> [co, 1, n_group, group size]
         # inp  [n_token, ci] -> [1, n_token, n_group, group size]
-        if self.merge_samples:
-            inp = inp.to(w.device)
-            inp = inp.view(-1, inp.shape[-1])
-            inp = inp.reshape(1, inp.shape[0], -1, self.group_size)
-            input_feat = inp[:, 0 :: inp.shape[1] // self.n_sample_token]
-        else:
-            inp = inp.to(w.device)
-            inp = inp.view(-1, inp.shape[-1])
-            inp = inp.reshape(1, inp.shape[0], -1, self.group_size)
-            input_feat = inp[:, 0 :: inp.shape[1] // int(self.n_sample_token)].contiguous()
+        inp = inp.to(w.device)
+        inp = inp.view(-1, inp.shape[-1])
+        inp = inp.reshape(1, inp.shape[0], -1, self.group_size)
+        # Keep every token when there are fewer than n_sample_token of them.
+        step = max(1, inp.shape[1] // int(self.n_sample_token))
+        input_feat = inp[:, 0::step]
+        if not self.merge_samples:
+            input_feat = input_feat.contiguous()
             torch.cuda.empty_cache()
 
         w = w.reshape([w.shape[0], 1, -1, self.group_size])
@@ -255,9 +273,7 @@ class AutoLayerClip:
                 cur_w = torch.clamp(w, min_val, max_val)
                 org_w_shape = cur_w.shape
                 cur_w = cur_w.reshape([-1, self.group_size])
-                quant_dequant_weight = fake_quant_dequant(
-                    cur_w, method="abs_max_channel_wise", bits=self.weight_bits
-                )
+                quant_dequant_weight = self._quant_dequant_groups(cur_w)
                 quant_dequant_weight = quant_dequant_weight.reshape(org_w_shape)
                 cur_out = (input_feat * quant_dequant_weight).sum(dim=-1)
                 # co, 1, n_group, 1
