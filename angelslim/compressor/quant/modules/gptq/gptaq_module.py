@@ -89,7 +89,6 @@ class GPTAQModule:
         w_weight[:, dead] = 0
         self.dXXT[:, dead] = 0
 
-        g_idx = []
         scale = []
         zero = []
         now_idx = 1
@@ -188,15 +187,8 @@ class GPTAQModule:
         print_info(f" duration: {(time.time() - tick)}")
         print_info(f" avg loss: {torch.sum(losses).item() / self.nsamples}")
 
-        group_size = group_size if group_size != -1 else self.columns
-        if static_groups and actorder:
-            g_idx = [perm[i] // group_size for i in range(self.columns)]
-        else:
-            g_idx = [i // group_size for i in range(self.columns)]
-        g_idx = torch.tensor(g_idx, dtype=torch.int32, device=q_weight.device)
         if actorder:
             q_weight = q_weight[:, invperm]
-            g_idx = g_idx[invperm]
 
         norm_loss = torch.norm(
             q_weight.reshape(self.layer.weight.shape).type_as(self.layer.weight.data)
@@ -225,7 +217,10 @@ class GPTAQModule:
         self.w = self.w.cpu()
         del self.w
         torch.cuda.empty_cache()
-        return scale, zero, g_idx
+        # q_weight is already back in the original column order, so unlike
+        # GPTQModule there is no input permutation for the caller to fold into
+        # the preceding layers.
+        return scale, zero, None
 
     def free(self):
         self.h = None
