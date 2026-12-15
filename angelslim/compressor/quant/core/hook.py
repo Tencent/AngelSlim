@@ -31,7 +31,7 @@ class PTQHook:
 
     def apply_hook(self):
         print_info("Searching observer layers...")
-        self.quant_layers_dict = self.quant_model.get_observer_layers()
+        self.quant_layers_dict = self._get_quant_layers()
         print_info(f"Find {len(self.quant_layers_dict)} quant layers.")
         self.kv_names = self.quant_model.get_kvcache_observer_layers_names(
             self.quant_layers_dict.keys()
@@ -72,6 +72,31 @@ class PTQHook:
                 kv_cache_observer_class=kv_cache_observer,
                 quant_bits=quant_bits,
             )
+
+    def _get_quant_layers(self):
+        """Layers to quantize, without those matching the user's ``ignore_layers``.
+
+        Ignored layers are added to ``ignore_layers`` by full name, because the
+        loaders match the exported list by exact name.
+        """
+        # Imported here: ckpt_convert imports modules, which imports this package.
+        from ..ckpt_convert.convert import compile_pattern
+
+        # Read first: adapters append every layer they skip to this same list.
+        matchers = [compile_pattern(p) for p in self.quant_model.skip_layer_names() or []]
+        layers = self.quant_model.get_observer_layers()
+        kept = {
+            name: layer
+            for name, layer in layers.items()
+            if not any(match(name) for match in matchers)
+        }
+        ignored = [name for name in layers if name not in kept]
+        if ignored:
+            print_info(f"Skip {len(ignored)} layers matching ignore_layers: {ignored}")
+            self.quant_model.quant_config.quant_algo_info["ignore_layers"] = (
+                self.quant_model.skip_layer_names() + ignored
+            )
+        return kept
 
     def apply_smooth_hook(self, smooth_mapping_layers, smooth_observer):
         for smooth_layer, _ in smooth_mapping_layers.values():
