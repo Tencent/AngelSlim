@@ -41,7 +41,6 @@ from .trainers.trainer_factory import TrainerFactory
 __all__ = ["QAT"]
 
 
-@CompressorFactory.register
 def _qdq_weight_scale(weight_quantizer, scale):
     """Translate a QAT weight-quantizer scale into what ``QDQModule`` expects.
 
@@ -59,6 +58,7 @@ def _qdq_weight_scale(weight_quantizer, scale):
     return scale
 
 
+@CompressorFactory.register
 class QAT:
     def __init__(self, model, slim_config=None):
         self.quant_model = model
