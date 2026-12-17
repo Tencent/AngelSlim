@@ -164,6 +164,27 @@ def quantize_weight_int(
     return x, scales
 
 
+@torch.no_grad()
+def quantize_weight_int4_groupwise(
+    weight: torch.Tensor, group_scale: torch.Tensor, group_size: int
+) -> torch.Tensor:
+    """Symmetric int4 group-wise quantization: ``clamp(round(w / s), -8, 7)``.
+
+    ``group_scale`` is the int4 step per group, shape
+    ``(out_features, in_features // group_size)``; dequantization is
+    ``q * group_scale``. Returns integer values (as float) in [-8, 7].
+    """
+    assert weight.dim() == 2, "weight must be 2D"
+    assert weight.shape[1] % group_size == 0, "in_features must be divisible by group_size"
+    assert group_scale.shape == (weight.shape[0], weight.shape[1] // group_size), (
+        f"group_scale shape {tuple(group_scale.shape)} does not match weight "
+        f"{tuple(weight.shape)} with group_size {group_size}"
+    )
+    w = weight.float().reshape(weight.shape[0], -1, group_size)
+    s = group_scale.float().clamp(min=1e-10).unsqueeze(-1).to(w.device)
+    return torch.clamp(torch.round(w / s), -8, 7).reshape(weight.shape)
+
+
 def tensor_quant_dequant_int(x, scales, bits=8):
     if scales.ndim == 2:  # weight group-wise
         scales = torch.repeat_interleave(scales, x.shape[1] // scales.shape[1], dim=-1)

@@ -25,11 +25,11 @@ from ....utils import get_best_device
 from ..core import (
     QuantConfig,
     dequantize_gemm,
-    fake_quant_dequant,
     gemm_fp8,
     pack_weight_to_int8,
     quantize_activation_per_tensor_fp8,
     quantize_weight_int,
+    quantize_weight_int4_groupwise,
     quantize_weight_per_tensor_fp8,
     reduce_block_padding,
     tensor_quant_dequant_fp8,
@@ -551,23 +551,20 @@ class QDQModule(torch.nn.Module):
         self.group_size = group_size
         if "fp8" in quant_algo:
             if "w4a8" in self.quant_algo:
-                max_value_group_wise = weight_scale.clone()
+                # ``weight_scale`` is the per-group abs-max, shape
+                # (out_features, in_features // group_size).
                 # weight(bf16) -> fp8 -> int4
                 # dweight(int4) -> fp8 -> weight(bf16)
+                max_value_group_wise = weight_scale.clone()
                 tensor_wise_scale = max_value_group_wise.max() / 448.0
-                new_weight_bf16 = weight
-                new_weight_bf16_qdq = fake_quant_dequant(
-                    new_weight_bf16, method="groupwise", bits=4, group_size=group_size
-                )
-                quant_weight, _ = quantize_weight_int(
-                    new_weight_bf16_qdq, max_value_group_wise, bits=4
-                )
-
+                # The exported int4 format (see ``_packed_weight`` in save.py
+                # and ``bf16_to_int4_pack``) dequantizes as
+                # ``q * (absmax / 8)`` with ``q`` in [-8, 7], so the weight has
+                # to be quantized on exactly that grid.
+                scale_int4 = max_value_group_wise / 8
+                quant_weight = quantize_weight_int4_groupwise(weight, scale_int4, group_size)
                 quant_weight = pack_weight_to_int8(quant_weight)
-                del new_weight_bf16_qdq, new_weight_bf16
-                self.weight_scale_int4 = torch.nn.Parameter(
-                    max_value_group_wise / 8, requires_grad=False
-                )
+                self.weight_scale_int4 = torch.nn.Parameter(scale_int4, requires_grad=False)
                 weight_scale = tensor_wise_scale
             else:
                 quant_weight, weight_scale = quantize_weight_per_tensor_fp8(weight, weight_scale)
