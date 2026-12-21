@@ -47,8 +47,6 @@ class GPTAQModule:
         if len(inp.shape) == 4:
             inp = inp[0, 0, :, :]
             native_inp = native_inp[0, 0, :, :]
-        inp = inp.squeeze()
-        native_inp = native_inp.squeeze()
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
             native_inp = native_inp.unsqueeze(0)
