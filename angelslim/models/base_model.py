@@ -293,12 +293,7 @@ class BaseLLMModel(metaclass=ABCMeta):
         if name in self.weight_scales_dict:
             weight_scale = self.weight_scales_dict[name]
 
-        if hasattr(self.quant_config.quant_algo_info, "w_group_size"):
-            self.group_size = self.quant_config.quant_algo_info.w_group_size
-        elif hasattr(self.quant_config.quant_algo_info, "group_size"):
-            self.group_size = self.quant_config.quant_algo_info.group_size
-        else:
-            self.group_size = 128
+        self.group_size = self.quant_config.quant_algo_info.get("w_group_size", 128)
 
         print_info(f"use weight group size {self.group_size}")
 
