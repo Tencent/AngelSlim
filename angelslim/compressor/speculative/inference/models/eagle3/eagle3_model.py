@@ -529,7 +529,7 @@ class Eagle3Model(nn.Module):
                         elif m == "progress":
                             can_stop = can_stop and score and score > 0.3
                         elif m == "remain":
-                            can_stop = can_stop and score and score < 200
+                            can_stop = can_stop and score is not None and score < 200
                     if early_stop_smooth_type == "paragraph_mean":
                         for p in predictors:
                             p.clear_before()

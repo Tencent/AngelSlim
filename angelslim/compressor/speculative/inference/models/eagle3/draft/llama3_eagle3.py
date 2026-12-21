@@ -636,13 +636,13 @@ class Llama3Eagle3Drafter(BaseEagle3Drafter):
                 early_stop_signal = torch.sigmoid(signal_params.squeeze(-1).float())
                 early_stop_signal = early_stop_signal.view(-1, 1).mean(dim=0)
             elif self.early_stop_method == "remain":
-                early_stop_signal = torch.exp(signal_params.squeeze(-1).float()).mean()
+                early_stop_signal = torch.expm1(signal_params.float()).clamp_min(0)
                 early_stop_signal = early_stop_signal.view(-1, 1).mean(dim=0)
             elif self.early_stop_method == "confidence_progress_remain":
                 signal_params = signal_params.view(-1, 3).float()
                 confidence = torch.sigmoid(signal_params[:, 0])[:, None]
                 progress = torch.sigmoid(signal_params[:, 1])[:, None]
-                remain = torch.exp(signal_params[:, 2])[:, None]
+                remain = torch.expm1(signal_params[:, 2]).clamp_min(0)[:, None]
                 early_stop_signal = torch.cat((confidence, progress, remain), dim=-1)
                 early_stop_signal = early_stop_signal.view(-1, 3).mean(dim=0)
 
