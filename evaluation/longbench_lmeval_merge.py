@@ -52,6 +52,11 @@ def main() -> int:
             continue
         with open(path, encoding="utf-8") as f:
             part = json.load(f)
+        # Each worker owns only its requested variant, even at the same git SHA.
+        unexpected = set(part.get("variants", {})) - {v}
+        if unexpected:
+            problems.append({"variant": v, "reason": f"unexpected variants: {sorted(unexpected)}"})
+            continue
         # Reject a stale per-variant JSON: every part must share the run's git_sha.
         part_sha = part.get("env", {}).get("git_sha")
         if seed_sha is None and part_sha is not None:
