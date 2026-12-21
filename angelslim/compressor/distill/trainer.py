@@ -30,6 +30,13 @@ class DistillSeq2SeqTrainer(Seq2SeqTrainer):
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        # compute_loss returns a per-micro-batch mean and ignores
+        # num_items_in_batch. HF Trainer only divides the loss by the number of
+        # gradient accumulation steps when model_accepts_loss_kwargs is False
+        # (it is True for most CausalLMs, whose forward takes **kwargs), and it
+        # also tells DeepSpeed not to scale. Without this, gradients grow
+        # linearly with gradient_accumulation_steps.
+        self.model_accepts_loss_kwargs = False
         if teacher_model is None:
             raise ValueError("DistillSeq2SeqTrainer requires a teacher_model.")
 
