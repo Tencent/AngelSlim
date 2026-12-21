@@ -41,6 +41,23 @@ from .trainers.trainer_factory import TrainerFactory
 __all__ = ["QAT"]
 
 
+def _qdq_weight_scale(weight_quantizer, scale):
+    """Translate a QAT weight-quantizer scale into what ``QDQModule`` expects.
+
+    The QAT int4 quantizer of ``w4a8_fp8`` stores the int4 *step* per group
+    (``x_q = clamp(round(x / scale), -8, 7) * scale``), while ``QDQModule``
+    takes the per-group abs-max and exports ``absmax / 8`` as the int4 step.
+    Multiply by 8 so the exported int4 grid is exactly the one trained on.
+    """
+    if scale is None:
+        return None
+    scale = scale.data.clone() if isinstance(scale, torch.nn.Parameter) else scale
+    if getattr(weight_quantizer, "is_w4a8_fp8", False):
+        # Same clamp as Quantizer.fake_quant applies during training.
+        scale = scale.clamp(1e-4, 1e4) * (weight_quantizer.qmax + 1)
+    return scale
+
+
 @CompressorFactory.register
 class QAT:
     def __init__(self, model, slim_config=None):
@@ -393,7 +410,7 @@ class QAT:
                 if isinstance(m, QuantLinear)
             ]:
                 weight_scale = (
-                    module.weight_quantizer.scale.data.clone()
+                    _qdq_weight_scale(module.weight_quantizer, module.weight_quantizer.scale)
                     if hasattr(module, "weight_quantizer")
                     else None
                 )
@@ -446,7 +463,10 @@ class QAT:
             bias = self._sym_gather_clone(getattr(module, "bias", None))
             weight_scale = None
             if hasattr(module, "weight_quantizer"):
-                weight_scale = self._sym_gather_clone(module.weight_quantizer.scale)
+                weight_scale = _qdq_weight_scale(
+                    module.weight_quantizer,
+                    self._sym_gather_clone(module.weight_quantizer.scale),
+                )
             input_scale = None
             if module.use_act_quant and hasattr(module, "act_quantizer"):
                 aq = module.act_quantizer
