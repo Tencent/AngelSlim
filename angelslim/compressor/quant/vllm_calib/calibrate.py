@@ -28,7 +28,7 @@ from ....utils.vllm_calibration_dp import (
     run_vllm_calibration_with_dp,
     validate_vllm_calibration_dp_args,
 )
-from . import image_embeds, worker_bootstrap
+from . import hy4_text, image_embeds, worker_bootstrap
 from .hooks import (
     get_activation_stats,
     get_moe_channel_stats,
@@ -59,9 +59,11 @@ from .kvcache import (
     setup_kvcache_perhead_hooks,
 )
 from .llm import (
+    add_model_args,
     apply_on_draft_model,
     attention_backend,
-    hf_config,
+    collector_hf_inputs,
+    load_rollout_prompts,
     parse_with_yaml,
     patch_hpc_version,
     remap_mtp_stats_to_checkpoint,
@@ -100,8 +102,7 @@ SAMPLING = dict(temperature=0.8, top_p=0.95)
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("-c", "--config", help="flat YAML whose keys are option names")
-    p.add_argument("--model-path")
-    p.add_argument("--hf-overrides", type=json.loads, help="Runtime HF config overrides (JSON)")
+    add_model_args(p)
     p.add_argument("--ptq-data-path", help="TextDataset JSONL, or VLM rollout rows")
     p.add_argument("--output-dir")
     p.add_argument("--image-dir", help="VLM images (default: <data dir>/images)")
@@ -172,21 +173,10 @@ def _model_config(model_path):
         return json.load(f)
 
 
-def vlm_prompts(args):
+def vlm_prompts(args, options=None):
     """VLM rollout rows -> ``(prompts, max_images)``; built before the engine needs it."""
-    from transformers import AutoTokenizer
-
-    from .llm import build_prompts, load_records
-
-    cfg = hf_config(args.model_path, args.hf_overrides)
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
-    image_dir = args.image_dir or os.path.join(
-        os.path.dirname(os.path.abspath(args.ptq_data_path)), "images"
-    )
-    prompts, n_mm, max_images = build_prompts(
-        load_records(args.ptq_data_path, args.num_samples), tokenizer, image_dir,
-        int(cfg.image_token_id), args.max_length, args.max_images_per_prompt,
-    )  # fmt: skip
+    cfg, tokenizer = collector_hf_inputs(args, options or {})
+    prompts, n_mm, max_images = load_rollout_prompts(args, tokenizer, cfg.image_token_id)
     print(f"[calibrate] {len(prompts)} prompts, {n_mm} multimodal")
     return prompts, (max(1, max_images) if n_mm else 0)
 
@@ -207,13 +197,14 @@ def text_prompts(args, tokenizer):
     return [tokenizer.decode(d["input_ids"][0]) for d in data]
 
 
-def build_llm(args, vlm, max_images):
+def build_llm(args, vlm, max_images, options=None):
+    use_vision = vlm and not (options or {}).get("language_model_only", False)
     kwargs = dict(
         model=args.model_path, load_format="dummy" if args.skip_weight_loading else "auto",
         enforce_eager=True, enable_chunked_prefill=True, tensor_parallel_size=args.tp_size,
         distributed_executor_backend=args.distributed_executor_backend,
         enable_expert_parallel=False, max_num_seqs=args.batch_size,
-        max_model_len=args.max_length + (args.vision_budget if vlm else 0) + 16,
+        max_model_len=args.max_length + (args.vision_budget if use_vision else 0) + 16,
     )  # fmt: skip
     if args.kv_only:
         kwargs.update(max_num_batched_tokens=65536, num_gpu_blocks_override=4096)
@@ -239,6 +230,8 @@ def build_llm(args, vlm, max_images):
         )
     if args.hf_overrides:
         kwargs["hf_overrides"] = args.hf_overrides
+    if options:
+        kwargs.update(options)
     return LLM(**kwargs)
 
 
@@ -392,10 +385,13 @@ def run_one_calibration(args, llm=None, return_llm=False):
     if args.image_embeds_dir:
         os.environ["VLLM_IMAGE_EMBEDS_DIR"] = args.image_embeds_dir
     vlm = "image_token_id" in _model_config(args.model_path)
-    prompts, max_images = vlm_prompts(args) if vlm else (None, 0)
+    options = hy4_text.collector_options(args)
+    prompts, max_images = vlm_prompts(args, options) if vlm else (None, 0)
     if llm is None:
-        llm = build_llm(args, vlm, max_images)
+        llm = build_llm(args, vlm, max_images, options)
     llm.llm_engine.collective_rpc(worker_bootstrap())
+    if options:
+        print("[calibrate] HY4 text:", llm.apply_model(hy4_text.verify_text_model))
     if prompts is None:
         prompts = text_prompts(args, llm.get_tokenizer())
 

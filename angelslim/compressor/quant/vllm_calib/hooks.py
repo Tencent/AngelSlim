@@ -354,12 +354,17 @@ def _vllm_classes():
     from vllm.model_executor.layers.linear import LinearBase
 
     try:
-        from vllm.model_executor.layers.fused_moe.layer import FusedMoE as moe_cls
+        from vllm.model_executor.layers.fused_moe.layer import FusedMoE
     except ImportError:
-        # Builds where FusedMoEFactory returns a MoERunner owning a RoutedExperts.
-        from vllm.model_executor.layers.fused_moe.routed_experts import (
-            RoutedExperts as moe_cls,
-        )
+        FusedMoE = None
+    # Some builds still export FusedMoE, but as a factory returning a MoERunner.
+    # find_modules needs the actual class that owns w13_weight, not the factory.
+    if isinstance(FusedMoE, type):
+        moe_cls = FusedMoE
+    else:
+        from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+
+        moe_cls = RoutedExperts
     return [torch.nn.Linear, LinearBase], moe_cls
 
 

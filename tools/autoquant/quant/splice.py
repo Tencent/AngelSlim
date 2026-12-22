@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Swap whole, isolated routed-expert shards from NVFP4 to MXFP8 without re-quantizing."""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from collections import defaultdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
+from tools.autoquant.judger.artifacts import read_json, write_json  # noqa: E402
+from tools.autoquant.quant.adapters import detect  # noqa: E402
+from tools.autoquant.quant.formats import PACKED_FIELDS  # noqa: E402
+from tools.autoquant.quant.genconfig import layers  # noqa: E402
+
+INDEX = "model.safetensors.index.json"
+EXPERT_KEY = re.compile(
+    r"model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.(.+)"
+)
+FORMATS = {
+    "mxfp8": {"weight", "weight_scale"},
+    "nvfp4": set(PACKED_FIELDS["nvfp4"]),
+}
+
+
+def inspect_checkpoint(path):
+    """Check actual split tensors, not just the format declared in config.json."""
+    config = read_json(path / "config.json")
+    qc = config["quantization_config"]
+    if qc["quant_method"] != "compressed-tensors" or not qc["config_groups"]:
+        raise ValueError(f"{path}: expected a compressed-tensors checkpoint")
+    nested = (config.get("text_config") or {}).get("quantization_config")
+    if nested and nested != qc:
+        raise ValueError(f"{path}: conflicting text and model quantization metadata")
+    index = read_json(path / INDEX)["weight_map"]
+    adapter = detect(config, index)
+    for shard in set(index.values()):
+        if Path(shard).name != shard or not (path / shard).is_file():
+            raise ValueError(f"{path}: missing or invalid shard {shard}")
+    tensors, leaves = defaultdict(set), defaultdict(set)
+    for key in index:
+        if adapter.trunk_layer(key) is None:
+            continue
+        m = EXPERT_KEY.fullmatch(key)
+        if m:
+            layer = int(m[1])
+            tensors[layer, m[2], m[3]].add(m[4])
+            leaves[layer, m[2]].add(m[3])
+        elif re.match(r"model\.layers\.\d+\.mlp\.experts\.", key):
+            raise ValueError(f"unexpected fused or unsupported expert: {key}")
+    formats = {}
+    for (layer, expert, _), fields in tensors.items():
+        fmt = next((k for k, v in FORMATS.items() if v == fields), None)
+        if not fmt or formats.setdefault(layer, fmt) != fmt:
+            raise ValueError(f"invalid or mixed expert precision in layer {layer}")
+        adapter.check_format(fmt)
+        if leaves[layer, expert] != {"gate_proj", "up_proj", "down_proj"}:
+            raise ValueError(f"missing projection in layer {layer}, expert {expert}")
+    if not formats:
+        raise ValueError(f"{path}: no split routed experts")
+    return config, index, formats
+
+
+def shard_plan(index):
+    by_shard = defaultdict(set)
+    for key, shard in index.items():
+        match = EXPERT_KEY.fullmatch(key)
+        by_shard[shard].add(int(match[1]) if match else None)
+    return by_shard
+
+
+def merged_config(base, config, donor, index, selected):
+    """Rebuild targets from the actual modules; groups can span Linear, MTP and experts."""
+    from angelslim.compressor.quant.ckpt_convert.convert import Layout
+    from angelslim.compressor.quant.ckpt_convert.export import (
+        _cs_match,
+        build_cs_config,
+    )
+
+    runtime = Layout(str(base)).runtime_name
+    qc = config["quantization_config"]
+    quantized, schemes = {}, {}
+    for key in index:
+        if not key.endswith(".weight_scale"):
+            continue
+        module = key.removesuffix(".weight_scale")
+        match = EXPERT_KEY.fullmatch(key)
+        switching = match and int(match[1]) in selected
+        meta = donor["quantization_config"] if switching else qc
+        group = next(
+            (
+                g
+                for g, spec in meta["config_groups"].items()
+                if _cs_match(runtime(module), spec["targets"])
+            ),
+            None,
+        )
+        if group is None or _cs_match(runtime(module), meta.get("ignore", [])):
+            raise ValueError(f"quantized tensor not covered by its metadata: {module}")
+        name = "splice_" + group if switching else group
+        scheme = dict(meta["config_groups"][group])
+        scheme.pop("targets")
+        scheme.setdefault("format", meta["format"])
+        if switching and scheme["format"] != "mxfp8-quantized":
+            raise ValueError(f"donor is not MXFP8: {module}")
+        schemes[name] = scheme
+        quantized[module] = name
+    plain = {key.removesuffix(".weight") for key in index if key.endswith(".weight")}
+    new_qc = build_cs_config(quantized, plain - quantized.keys(), qc["ignore"], schemes, runtime)
+    config["quantization_config"] = new_qc
+    if "quantization_config" in (config.get("text_config") or {}):
+        config["text_config"]["quantization_config"] = new_qc
+    return config
+
+
+def splice(base, donor, selection, out, copy=False, max_fallback_layers=None):
+    from angelslim.compressor.quant.ckpt_convert.export import _copy_aux
+
+    if out.exists() or out.is_relative_to(base) or out.is_relative_to(donor):
+        raise ValueError("choose a fresh output directory outside both checkpoints")
+    config, a, formats = inspect_checkpoint(base)
+    other, b, donor_formats = inspect_checkpoint(donor)
+    for key in ("model_type", "num_hidden_layers", "hidden_size", "vocab_size", "text_config"):
+        left, right = config.get(key), other.get(key)
+        if key == "text_config":
+            left, right = dict(left or {}), dict(right or {})
+            left.pop("quantization_config", None)
+            right.pop("quantization_config", None)
+        if left != right:
+            raise ValueError(f"different source architectures: {key}")
+    selected = layers(selection, set(formats))
+    existing = {i for i, fmt in formats.items() if fmt == "mxfp8"}
+    budget = detect(config, a).budget(len(formats), maximum=max_fallback_layers)
+    if existing & selected or len(existing | selected) > budget:
+        raise ValueError(f"select new NVFP4 layers within the total budget of {budget} layers")
+    if any(donor_formats.get(i) != "mxfp8" for i in selected):
+        raise ValueError("every requested donor layer must be MXFP8")
+    plan = shard_plan(a)
+    if plan != shard_plan(b):
+        raise ValueError("shard plans differ")
+    take = {s for s, ids in plan.items() if selected & ids}
+    if any(not plan[s] <= selected for s in take):
+        raise ValueError("a selected shard also contains other layers or non-expert tensors")
+
+    def modules(idx):
+        return {k.rsplit(".", 1)[0] for k, s in idx.items() if s in take}
+
+    if modules(a) != modules(b):
+        raise ValueError("the selected shards have different experts or projections")
+    merged = {k: s for k, s in a.items() if s not in take}
+    merged.update({k: s for k, s in b.items() if s in take})
+    result = merged_config(base, config, other, merged, selected)
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=out.parent) as temp:
+        folder = Path(temp)
+        for shard in plan:
+            src = (donor if shard in take else base) / shard
+            (shutil.copyfile if copy else os.link)(src, folder / shard)
+        _copy_aux(str(base), str(folder))
+        write_json(folder / INDEX, {"metadata": {}, "weight_map": merged})
+        write_json(folder / "config.json", result)
+        inspect_checkpoint(folder)
+        folder.rename(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["trunk"], default="trunk")
+    parser.add_argument("--base", required=True, type=Path)
+    parser.add_argument("--from", required=True, dest="donor", type=Path)
+    parser.add_argument("--layers", required=True)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--max-fallback-layers", type=int, help="total expert layer budget")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--copy", action="store_true", help="copy across filesystems")
+    storage.add_argument("--hardlink", action="store_true", help="default, same filesystem")
+    args = parser.parse_args()
+    try:
+        splice(
+            args.base.resolve(),
+            args.donor.resolve(),
+            args.layers,
+            args.out.resolve(),
+            args.copy,
+            args.max_fallback_layers,
+        )
+    except (ValueError, KeyError, OSError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

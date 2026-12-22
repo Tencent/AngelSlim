@@ -58,7 +58,7 @@ AngelSlim是腾讯自研的，致力于打造更易用、更全面和更高效�
      - - FP8-Static/Dynamic
        - INT8-Dynamic
        - INT4-GPTQ/AWQ/GPTAQ
-       - NVFP4
+       - [Qwen3 低精度配方](https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3)
        - LeptoQuant
        - Tequila
      - - Eagle3

@@ -1,0 +1,313 @@
+# Local AutoQuant for Qwen, GLM and HY4
+
+[中文导读](README_cn.md) · [Installation](#pure-open-source-install-check) ·
+[Qwen3 Dense](#qwen3-dense-example) · [HY V4 text only](#hy-v4-vl-text-only) ·
+[Offline tests](#offline-tests)
+
+Give a shell-capable agent the filled-in [prompt](PROMPT.md) and the
+[search skill](../../skills/quant-search/SKILL.md), or run the same CLIs yourself.
+The agent proposes variants and interprets evidence. The tools validate, quantize, score and
+track them locally. No agent SDK, hosted judge, model registry or remote job scheduler is required.
+See [KL scoring and kernel options](judger/README.md) and
+[downstream task formats](benchmarks/README.md) for the evaluation side.
+
+The CLI implementation lives here. `quant/` prepares calibration data, resolves recipes
+and exports checkpoints; `judger/` compares token distributions; `benchmarks/` runs tasks.
+[expctl.py](expctl.py) records progress. [track.py](track.py) independently checks the
+artifacts, actual kernels and task budgets. The old skill scripts and `tools/hy4_calib_data.py`
+remain compatible entry points.
+
+## Pick the recipe
+
+With `base.template: auto` the generator reads `config.json` and real weight names, not the
+directory name. `--template path/to/recipe.yaml` overrides it. `--list` prints actual group
+names and matches. Use a fresh variant name for each recipe; never overwrite the base model.
+
+- [Qwen](../../skills/quant-search/references/models/qwen.md): Qwen2/3 Dense defaults to
+  INT4 GPTQ. Qwen2/3 MoE has separate attention and routed expert groups. Block zero is eligible.
+- [GLM](../../skills/quant-search/references/models/glm.md): GLM Dense defaults to dynamic
+  FP8. GLM-4 MoE and GLM-5 DSA use the mixed template and exclude flat draft layers.
+- [HY4](../../skills/quant-search/references/models/hy4.md): use the
+  [Flash skill](../../skills/hy4-quant-search/SKILL.md) and [spec](quant/search.example.yaml)
+  for MXFP8 linears and block FP8 experts. Keep expert coverage fixed when comparing algorithms.
+  For the text trunk of **HYV4VLForConditionalGeneration** on upstream vLLM, use the
+  separate [text-only spec](quant/search.hy4-text.yaml) and [runtime options](#hy-v4-vl-text-only).
+
+`PTQWeightOnly` uses the checkpoint converter. `mixed` supports group overrides, layer
+ablations and explicit MoE fallback budgets. `fp8_blockwise` uses its native targets.
+`PTQ` templates use the separate Transformers pipeline; compare whole recipes, not mixed groups.
+Data-free recipes skip calibration. A detected VLM must have a compatible template; only HY4
+image calibration is supported here. All paths produce `<save_root>/<variant>/out`.
+
+## Prerequisites
+
+- Linux, Python 3.10+, the [AngelSlim dependencies](../../requirements/requirements.txt),
+  a local BF16 HF checkpoint with tokenizer and safetensors, and sufficient writable disk.
+  Use only trusted model directories: the underlying calibration code can load custom model code.
+- For vLLM calibration and scoring, check GPU capacity, the exact model architecture,
+  required kernel/quantization formats, MoE hooks when applicable and `prompt_logprobs`.
+  Export support alone does **not** imply inference support. For images also provide a compatible
+  local processor and Pillow. The benchmark runner uses `lm_eval`. SymPy backs the optional
+  `math_boxed` grader. Public holdouts (Apex, Pencil, CritPt, AA-LCR and MRCR) are prepared with
+  [benchmark adapters](benchmarks/README.md#public-holdout-adapters); licenses differ and no
+  dataset files are vendored here.
+- Keep calibration, KL validation and downstream evaluation data separate. For the first run use
+  small, disjoint local files. Do not put results or private samples in the source tree outside
+  the ignored `runs/` directory.
+
+### Pure open-source install check
+
+From the repository root, use a new directory on a disk with room for packages, model
+weights, Hessians and temporary output. `uv` and Python 3.12 are assumed below. A venv
+isolates Python packages, **not** the host driver or system libraries. These commands
+install from PyPI and run AngelSlim from source. Do not use `--system-site-packages`.
+
+```bash
+LAB=/path/to/local/autoquant-024
+mkdir -p "$LAB/tmp"
+export UV_CACHE_DIR="$LAB/uv" TMPDIR="$LAB/tmp"
+uv --no-config venv --no-project --python python3.12 "$LAB/venv"
+uv --no-config pip install --python "$LAB/venv/bin/python" --default-index https://pypi.org/simple \
+  -r requirements/requirements.txt 'vllm==0.24.0' 'transformers==5.10.2' 'lm_eval==0.4.13'
+uv --no-config pip check --python "$LAB/venv/bin/python"
+source "$LAB/venv/bin/activate"
+export PYTHONNOUSERSITE=1 PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1
+export HF_HOME="$LAB/hf" XDG_CACHE_HOME="$LAB/cache" TRITON_CACHE_DIR="$LAB/triton"
+export VLLM_CACHE_ROOT="$LAB/vllm" TORCHINDUCTOR_CACHE_DIR="$LAB/inductor"
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 VLLM_NO_USAGE_STATS=1
+export VLLM_WORKER_MULTIPROC_METHOD=spawn TOKENIZERS_PARALLELISM=false
+CUDA_VISIBLE_DEVICES='' python3 -m unittest discover -s tests/autoquant -p 'test_*.py' -v
+CUDA_VISIBLE_DEVICES=0 python3 tools/autoquant/check_runtime.py --cuda \
+  --model /path/to/bf16
+```
+
+The 0.24.0 environment resolved Torch 2.11.0 (CUDA 13.0), Triton 3.6.0 and
+compressed-tensors 0.17.0. To check another release use a **new** `LAB` and clean shell.
+For the 0.35.0 comparison replace the two version pins with `vllm==0.35.0` and
+`transformers==5.25.1` (Torch 2.14.0, Triton 3.8.0, compressed-tensors 0.20.1).
+Keep a separate `uv pip freeze` and results directory per environment. An import or a
+version range in the project-wide requirements is not evidence of inference compatibility.
+
+The [preflight](check_runtime.py) prints actual package locations, checks every supplied
+`--model` against both the vLLM registry and the config parser, and optionally tests CUDA
+and worker imports. Use `--expert-emulation` to check the optional expert worker.
+The preflight never loads weights.
+Follow with **real** BF16 generation, a fresh independent KL self-check and a complete
+candidate reload. See [kernel and determinism notes](judger/README.md).
+Obtain public holdouts under their own licenses (Apex is CC BY-NC-SA 4.0).
+
+For the following Qwen and GLM checks, start with TP 1 and one request at a time:
+
+- **0.24.0:** `export VLLM_BATCH_INVARIANT=1` before starting the whole group. The
+  default Qwen3 Dense INT4 path used Machete; GLM-4 Dense dynamic FP8 used CUTLASS.
+- **0.35.0:** leave the invariant flag unset for the default Dense kernels. Native HF
+  PTQ sets `USE_HUB_KERNELS=0` in its subprocess: Transformers 5.25.1 can otherwise
+  request extra Hub kernels even when loading a local checkpoint.
+- **Qwen3-30B-A3B on either stack:** use a separate group; on 0.35.0,
+  `export VLLM_BATCH_INVARIANT=1 FLASHINFER_NO_DOWNLOAD=1` selected Triton BF16 experts
+  offline. Set `kernels=(--linear-backend emulation --mxfp8-linear-qdq --moe-backend emulation)`
+  for the mixed candidate only. These are **software** emulation paths, not native
+  throughput measurements. Exporting a smaller checkpoint does not guarantee a speedup.
+  For the alternative default FlashInfer path, provision matching binaries first.
+- For HY4, a registered class alone does not mean a local checkpoint's `model_type`
+  is compatible. Never rename the architecture to pass the check.
+
+### HY V4 VL text only
+
+This opt-in path uses the built-in `hy_v4_vl` parser on upstream vLLM **0.35.0**;
+0.24.0 lacks this architecture. A matching outer/text model-type pair and a
+`HYV4VLForConditionalGeneration` config are required. No source file or architecture
+is rewritten. The parser check does not establish numerical equivalence. For a new
+checkpoint compare real BF16 outputs against its trusted reference first.
+
+Use a fresh group and the matching FlashInfer binaries if required. Provision a GPU
+allocation that fits both passes; the example has TP 8. The default BF16 offload
+budget is **zero**. Set it on the shared CLI arguments below.
+Offloading uses pinned host memory per GPU and can be much slower than resident inference.
+Do not multiply the per-GPU budget by TP a second time on the CLI.
+
+```bash
+unset VLLM_BATCH_INVARIANT
+export VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export FLASHINFER_NO_DOWNLOAD=1 CUBLAS_WORKSPACE_CONFIG=:4096:8
+AQ=tools/autoquant
+MODEL=/path/to/bf16
+RUN_DIR=/path/to/new/local-run
+mkdir -p "$RUN_DIR"
+python3 "$AQ/check_runtime.py" --model "$MODEL" --hy4-text-only
+cp -n "$AQ/quant/search.hy4-text.yaml" "$RUN_DIR/spec.yaml"
+# Adjust resources in the copied spec, then verify the groups before allocating GPUs.
+gen=(python3 "$AQ/quant/genconfig.py" --spec "$RUN_DIR/spec.yaml" --model "$MODEL")
+"${gen[@]}" --list
+"${gen[@]}"
+python3 "$AQ/quant/run_ptq.py" --dry-run -c "$RUN_DIR/configs/grid.yaml"
+hy=(--hy4-text-only --tp 8 --attention-backend FLASHMLA_SPARSE --block-size 64 \
+    --max-model-len 2048 --max-num-batched-tokens 1024 --gpu-memory-utilization 0.87 \
+    --bf16-expert-offload-gb 0)
+kernels=()  # verify the actual linear and expert kernels on the target device
+```
+
+Use `"${hy[@]}"` for **all** KL and benchmark passes in steps 2–4 instead of their
+example TP/length settings. Add `"${kernels[@]}"` only for the candidate. Use `grid`
+as the variant, and `SAVE_ROOT="$RUN_DIR/checkpoints"`. See the
+[judger example](judger/README.md#hy-v4-vl-bf16-and-quantized-passes) for the exact commands.
+Only BF16 uses expert offload. The example runs RTN in both groups and searches block
+scales for FP8 experts. It needs no calibration data. For GPTQ, provide prepared data
+and explicit calibration settings, including the matching TP and BF16 offload budget.
+With `template: auto`,
+`hy4_text_only: true` keeps MTP, DFly, vision, layer 0, routers and the output head at
+source precision. Explicit templates must already exclude draft groups. No speculative
+decoding, image calibration, vision evaluation or speedup is implied.
+
+### Qwen3 Dense example
+
+Run the following Bash commands from the repository root in the same shell. Replace the input
+paths. This example uses a small Qwen3 Dense model. Set `TP` for inference and, for mixed
+templates, `base.calibrate.tp_size` and `base.num_workers` for your allocation. Only expose the
+assigned GPUs via `CUDA_VISIBLE_DEVICES`.
+
+### 1. Prepare a new experiment and preflight without GPUs
+
+```bash
+set -euo pipefail
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 VLLM_NO_USAGE_STATS=1
+MODEL=/path/to/local-qwen3-bf16
+CALIB=/path/to/calibration.jsonl
+VAL_INPUT=/path/to/validation.jsonl
+TASKS=/path/to/tasks.yaml
+TP=1
+RUN_DIR="${LAB:-$PWD}/runs/quant-demo"
+SAVE_ROOT="$RUN_DIR/checkpoints"
+AQ=tools/autoquant
+ctl=(python3 "$AQ/expctl.py" --run-dir "$RUN_DIR")
+mkdir -p "$RUN_DIR/calibration"
+# If a final holdout is required, reserve it before searching:
+# mkdir -p "$RUN_DIR/holdout"
+test -f "$RUN_DIR/spec.yaml" || cp "$AQ/quant/search.auto.yaml" "$RUN_DIR/spec.yaml"
+
+python3 "$AQ/quant/prepare.py" --src "$CALIB" --hf "$MODEL" \
+  --out "$RUN_DIR/calibration/ptq_data.jsonl" --mode chunked --ctx 2048
+gen=(python3 "$AQ/quant/genconfig.py" --spec "$RUN_DIR/spec.yaml" --model "$MODEL" \
+     --save-root "$SAVE_ROOT")
+"${gen[@]}" --list
+"${gen[@]}" --only anchor
+python3 "$AQ/quant/run_ptq.py" --dry-run -c "$RUN_DIR/configs/anchor.yaml"
+```
+
+The calibration file accepts `{"text":"..."}`, `{"messages":[...]}` or already rendered
+`{"input":"...","output":"..."}`. Keep `--ctx` equal to `base.dataset.max_seq_length`.
+`--mode mixed` packs adjacent short text from the same source. Overlong rows in `whole`
+or `mixed` require an explicit `--truncate head` or `--truncate keep-tail` to discard
+content; `chunked` preserves long text without merging examples. Large windows and
+unlimited collection are search options, not defaults. The validation file accepts text,
+messages or `input_ids`, with optional `source` and `id`.
+See [data and cache details](../../skills/quant-search/references/pipeline.md).
+The dry run checks routing and any required input data. It does not run vLLM or prove GPU fit.
+For data-free recipes skip `prepare.py`. For a native PTQ example, add
+`--template configs/qwen3/ptq/int4_gptq/qwen3-0_6b_int4_gptq.yaml` to `gen` **before**
+generating the first YAML. Do not use vLLM calibration options with native HF PTQ.
+
+For a second Qwen3 Dense candidate, uncomment `dense_rtn` under `variants` in the
+[example](quant/search.auto.yaml), run `"${gen[@]}" --only dense_rtn` and add `dense_rtn`
+to the array below. For other models use the actual group names from `--list`.
+
+### 2. Measure BF16 before testing candidates
+
+For example, `tasks.yaml` can point to a local JSONL of `{"prompt":"...","answer":"..."}`.
+Paths inside this file are relative to the YAML. Set `allowed_drop` in scaled score units only
+when the user has supplied a budget; `null` reports differences without a pass decision.
+
+```yaml
+tasks:
+  local_qa:
+    data_path: held_out.jsonl
+    metric: exact_match,none
+    scale: 100
+    allowed_drop: null
+```
+
+```bash
+bench=(python3 "$AQ/benchmarks/run.py" --run-dir "$RUN_DIR" --config "$TASKS" --tp "$TP")
+"${bench[@]}" --baseline --model "$MODEL"
+python3 "$AQ/judger/build_val_set.py" --model "$MODEL" --input "$VAL_INPUT" \
+  --out "$RUN_DIR/val.jsonl" --seed 0
+kl=(--run-dir "$RUN_DIR" --val "$RUN_DIR/val.jsonl" --tp "$TP" --k 1024)
+python3 "$AQ/judger/kl_score.py" ref --model "$MODEL" "${kl[@]}"
+python3 "$AQ/judger/kl_score.py" score --bf16 --model "$MODEL" "${kl[@]}"
+```
+
+Stop on a failed self-check. Do not mix references or compare different inference settings.
+If the baseline almost always emits the same token or is near chance, check the formatting
+on **training** examples first. A template change needs a fresh group and BF16 baseline.
+If `quality.rankable` is false, the top-k approximation is too uncertain for selection:
+increase `--k` and rebuild the reference, control and candidate measurements.
+
+### 3. Export and score one candidate at a time
+
+```bash
+variants=(anchor)
+# Supply the same kernel overrides when scoring and evaluating candidates.
+kernels=()
+for v in "${variants[@]}"; do
+  python3 "$AQ/quant/run_ptq.py" -c "$RUN_DIR/configs/$v.yaml"
+  "${ctl[@]}" set "$v" --stage scoring
+  if ! python3 "$AQ/judger/kl_score.py" score --model "$SAVE_ROOT/$v/out" \
+        --name "$v" "${kl[@]}" "${kernels[@]}"; then
+    "${ctl[@]}" set "$v" --stage failed --note 'KL scoring failed; inspect the engine log'
+    exit 1
+  fi
+  "${ctl[@]}" set "$v" --stage scored --kl "$RUN_DIR/kl/kl_$v.json"
+done
+python3 "$AQ/judger/report.py" --kl-dir "$RUN_DIR/kl" --baseline anchor --per-source \
+  --out "$RUN_DIR/kl/comparison.md"
+```
+
+The anchor is a smoke test, not a full search. Use
+[layer scans and controlled fallbacks](../../skills/quant-search/references/algorithms.md)
+to expand the experiment. Use `--resume` for interrupted runs with unchanged inputs.
+
+### 4. Evaluate shortlisted variants and report
+
+```bash
+v=anchor  # replace with a shortlisted name; repeat for each finalist
+"${ctl[@]}" set "$v" --stage evaluating
+if ! "${bench[@]}" --variant "$v" --model "$SAVE_ROOT/$v/out" "${kernels[@]}"; then
+  "${ctl[@]}" set "$v" --stage failed --note 'Benchmark execution failed'
+  exit 1
+fi
+"${ctl[@]}" set "$v" --stage done --eval "$RUN_DIR/eval/$v/metrics.json"
+python3 "$AQ/track.py" --run-dir "$RUN_DIR"
+```
+
+Read `report.md` and `summary.json` in `RUN_DIR`. A completed job is not necessarily eligible.
+Check `actual_kernels`, not just the requested flags. Plan the next round from the paired
+metrics and measured task losses. Record the decision before generating additional variants;
+keep the other settings fixed and use fresh names. For a separate final test, lock the
+selection and run the [holdout gate](benchmarks/README.md).
+Use the [decision rules](../../skills/quant-search/references/metrics.md) before recommending
+a checkpoint. For a passing finalist, run `"${ctl[@]}" card "$v" --note "$evidence"` with
+your measured performance, selection rationale, reproduction steps and limitations. This writes
+`<variant>/model_card.md` locally and never publishes anything. Keep `runs/MEMORY.md` and
+each `<variant>/{state,manifest}.json` with the run.
+
+## Offline tests
+
+Run the complete CPU suite from the checkout with `pytest` installed. The explicit GPU
+tests are opt-in; leave both flags unset for a local review without model downloads.
+
+```bash
+unset AUTOQUANT_GPU_TEST AUTOQUANT_MODEL_GPU_TEST
+HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 CUDA_VISIBLE_DEVICES='' \
+  python3 -m pytest -q tests/autoquant tests/test_autoquant_*.py tests/test_vllm_calibrate_hooks.py
+```
+
+CPU tests use synthetic weights and statistics. The opt-in producer integration tests use
+local random models and real GPU calibration through the same CLI (no downloads):
+
+```bash
+CUDA_VISIBLE_DEVICES=0 AUTOQUANT_MODEL_GPU_TEST=1 HF_HUB_OFFLINE=1 \
+  python3 -m unittest discover -s tests -p 'test_autoquant_models_gpu.py' -v
+```
+
+These tests establish pipeline compatibility, not model accuracy. The scoring side has its own
+[integration test](judger/README.md).

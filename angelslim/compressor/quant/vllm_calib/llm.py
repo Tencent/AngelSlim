@@ -28,13 +28,16 @@ import platform
 import re
 
 __all__ = [
+    "add_model_args",
     "apply_on_draft_model",
     "attention_backend",
     "build_prompts",
+    "collector_hf_inputs",
     "flatten_angelslim_yaml",
     "get_draft_model_from_worker",
     "hf_config",
     "load_records",
+    "load_rollout_prompts",
     "parse_with_yaml",
     "patch_hpc_version",
     "remap_mtp_stats_to_checkpoint",
@@ -48,13 +51,34 @@ def patch_hpc_version():
     platform.python_version = lambda: version().rstrip("+")
 
 
-def hf_config(model_path, hf_overrides=None):
+def hf_config(model_path, hf_overrides=None, *, trust_remote_code=True):
     """HF config via vLLM, whose registry knows model types (e.g. ``hy_v4_vl``) that the
     installed transformers may not."""
     from vllm.transformers_utils.config import get_config
 
     kwargs = {"hf_overrides_kw": hf_overrides} if hf_overrides else {}
-    return get_config(model_path, trust_remote_code=True, **kwargs)
+    return get_config(model_path, trust_remote_code=trust_remote_code, **kwargs)
+
+
+def add_model_args(parser):
+    """Keep model selection identical for the activation and Hessian collectors."""
+    parser.add_argument("--model-path")
+    parser.add_argument(
+        "--hf-overrides", type=json.loads, help="Runtime HF config overrides (JSON)"
+    )
+    store_true(parser, "--hy4-text-only", help="use the upstream HY V4 VL text path")
+    parser.add_argument("--bf16-expert-offload-gb", type=float, help="HY4 CPU GiB per GPU")
+
+
+def collector_hf_inputs(args, options):
+    """Resolve the same config as the engine; HY4 text mode uses built-in classes only."""
+    from transformers import AutoTokenizer
+
+    overrides = options.get("hf_overrides", args.hf_overrides)
+    trust_remote_code = not options.get("language_model_only", False)
+    config = hf_config(args.model_path, overrides, trust_remote_code=trust_remote_code)
+    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=trust_remote_code)
+    return config, tokenizer
 
 
 def attention_backend(model_path, override=None):
@@ -101,9 +125,14 @@ def flatten_angelslim_yaml(cfg):
     }
     if stats_dir:
         flat["output_dir"] = stats_dir
-        flat["moe_stats_out"] = os.path.join(stats_dir, "moe_expert_stats.json")
-        if args.get("enable_mtp"):
-            flat["mtp_moe_stats_out"] = os.path.join(stats_dir, "mtp_moe_expert_stats.json")
+        from ..ckpt_convert import needs_moe_stats
+
+        quant = compression.get("quantization") or {}
+        # Do not reintroduce a default --moe-stats-out for Hessian-only GPTQ.
+        if quant.get("name") != "mixed" or needs_moe_stats(quant["config_groups"]):
+            flat["moe_stats_out"] = os.path.join(stats_dir, "moe_expert_stats.json")
+            if args.get("enable_mtp"):
+                flat["mtp_moe_stats_out"] = os.path.join(stats_dir, "mtp_moe_expert_stats.json")
     flat.update(args)
     return {k: v for k, v in flat.items() if v is not None}
 
@@ -205,6 +234,24 @@ def load_records(data_path: str, num_samples: int) -> list:
     if not records:
         raise ValueError(f"No usable records in {data_path}")
     return records
+
+
+def load_rollout_prompts(args, tokenizer, image_pad_id):
+    """Read rollout rows and reject images before either text-only collector opens them."""
+    records = load_records(args.ptq_data_path, args.num_samples)
+    if getattr(args, "hy4_text_only", False) and any(row["images"] for row in records):
+        raise ValueError("HY4 text-only calibration cannot use images")
+    image_dir = args.image_dir or os.path.join(
+        os.path.dirname(os.path.abspath(args.ptq_data_path)), "images"
+    )
+    return build_prompts(
+        records,
+        tokenizer,
+        image_dir,
+        int(image_pad_id),
+        args.max_length,
+        args.max_images_per_prompt,
+    )
 
 
 def build_prompts(records, tokenizer, image_dir, image_pad_id, max_length, image_cap):

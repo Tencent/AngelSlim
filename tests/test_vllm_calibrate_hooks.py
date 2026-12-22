@@ -84,6 +84,27 @@ def vllm_stubs(monkeypatch):
     monkeypatch.setattr(hooks, "patch_image_embeds", lambda _m: "embeds off")
 
 
+@pytest.mark.parametrize("factory_present", [True, False])
+def test_find_moe_layers_uses_routed_experts_when_fused_moe_is_not_a_class(
+    monkeypatch, factory_present
+):
+    prefix = "vllm.model_executor.layers.fused_moe"
+    layer = sys.modules[prefix + ".layer"]
+    if factory_present:
+        monkeypatch.setattr(layer, "FusedMoE", lambda: _FakeFusedMoE())
+    else:
+        monkeypatch.delattr(layer, "FusedMoE")
+    routed = types.ModuleType(prefix + ".routed_experts")
+    routed.RoutedExperts = _FakeFusedMoE
+    monkeypatch.setitem(sys.modules, routed.__name__, routed)
+
+    model = _ToyModel(with_moe=False)
+    assert hooks.find_moe_layers(model) == {}
+    model.experts = torch.nn.Module()
+    model.experts.routed_experts = _FakeFusedMoE()
+    assert hooks.find_moe_layers(model) == {"experts": model.experts.routed_experts}
+
+
 def test_setup_activation_hooks_registers_linear_and_moe_stats():
     model = _ToyModel(with_attention=False, with_moe=True)
     hooks.setup_activation_hooks(model, kv_granularity="none")

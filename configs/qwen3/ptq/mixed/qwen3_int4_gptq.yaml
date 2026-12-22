@@ -1,0 +1,35 @@
+# Dense Qwen2/3. All transformer blocks, including layer zero, are eligible.
+global:
+  save_path: /path/to/variant
+model:
+  name: Qwen
+  model_path: /path/to/bf16
+dataset:
+  name: TextDataset
+  data_path: /path/to/ptq_data.jsonl
+  max_seq_length: 2048
+  num_samples: 0
+compression:
+  name: PTQWeightOnly
+  calibrate:
+    backend: vllm
+    tp_size: 1
+    max_num_seqs: 2
+    distributed_executor_backend: mp
+    args:
+      gpu_memory_utilization: 0.65
+      max_num_batched_tokens: 2048
+      modules: 'model\.layers\.\d+\.(?:self_attn\.(?:qkv|q|k|v|o)_proj|mlp\.(?:gate_up|gate|up|down)_proj)$'
+  quantization:
+    name: mixed
+    save_name: compressed-tensors
+    algorithm: gptq
+    num_workers: 1
+    config_groups:
+      dense:
+        format: int4_group
+        group_size: 128
+        targets:
+          - 're:model\.layers\.\d+\.self_attn\.(?:q|k|v|o)_proj$'
+          - 're:model\.layers\.\d+\.mlp\.(?:gate|up|down)_proj$'
+    ignore_layers: [lm_head]

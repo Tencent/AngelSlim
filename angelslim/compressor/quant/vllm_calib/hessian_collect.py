@@ -25,14 +25,17 @@ import os
 import re
 import sys
 
+from . import hy4_text
 from .hessian import (
     dump_hessian_stats,
     setup_hessian_hooks,
     setup_hessian_hooks_on_draft,
 )
-from .llm import attention_backend
-from .llm import hf_config as load_hf_config
 from .llm import (
+    add_model_args,
+    attention_backend,
+    collector_hf_inputs,
+    load_rollout_prompts,
     parse_with_yaml,
     patch_hpc_version,
     remap_mtp_stats_to_checkpoint,
@@ -71,8 +74,7 @@ _COLLECTOR_ENV = {
 def parse_args(argv=None, overrides=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("-c", "--config", help="flat YAML whose keys are option names")
-    p.add_argument("--model-path")
-    p.add_argument("--hf-overrides", type=json.loads, help="Runtime HF config overrides (JSON)")
+    add_model_args(p)
     p.add_argument("--data-path", dest="ptq_data_path")
     p.add_argument("--dataset", help="angelslim DataLoaderFactory type, e.g. TextDataset")
     p.add_argument("--image-dir", help="VLM images (default: <data dir>/images)")
@@ -138,15 +140,9 @@ def build_inputs(args, tokenizer, hf_config):
     if pad_id is None:
         return load_chunks(args.ptq_data_path, tokenizer, args.max_length, args.num_samples), 0
 
-    from .llm import build_prompts, load_records
-
-    image_dir = args.image_dir or os.path.join(os.path.dirname(args.ptq_data_path), "images")
-    prompts, n_mm, max_images = build_prompts(
-        load_records(args.ptq_data_path, args.num_samples), tokenizer, image_dir,
-        int(pad_id), args.max_length, args.max_images_per_prompt,
-    )  # fmt: skip
+    prompts, n_mm, max_images = load_rollout_prompts(args, tokenizer, pad_id)
     print(f"[hessian] {len(prompts)} prompts, {n_mm} multimodal")
-    return prompts, max(1, max_images)
+    return prompts, 0 if getattr(args, "hy4_text_only", False) else max(1, max_images)
 
 
 def trunk_depth(hf_config):
@@ -199,13 +195,12 @@ def main(argv=None, overrides=None):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     patch_hpc_version()
-    from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
     from . import image_embeds, worker_bootstrap
 
-    hf_config = load_hf_config(args.model_path, args.hf_overrides)
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
+    options = hy4_text.collector_options(args)
+    hf_config, tokenizer = collector_hf_inputs(args, options)
     prompts, max_images = build_inputs(args, tokenizer, hf_config)
     if not prompts:
         raise ValueError(f"no usable prompts in {args.ptq_data_path}")
@@ -237,10 +232,13 @@ def main(argv=None, overrides=None):
         )
     if args.hf_overrides:
         kwargs["hf_overrides"] = args.hf_overrides
+    kwargs.update(options)
     llm = LLM(**kwargs)
 
     rpc = llm.llm_engine.collective_rpc
     rpc(worker_bootstrap())
+    if options:
+        print("[hessian] HY4 text:", llm.apply_model(hy4_text.verify_text_model))
     print("[hessian] " + str(llm.apply_model(setup_hessian_hooks)[0]))
     if args.enable_mtp:
         print("[hessian] draft: " + str(rpc(setup_hessian_hooks_on_draft)[0]))

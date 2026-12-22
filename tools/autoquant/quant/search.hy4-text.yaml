@@ -1,0 +1,17 @@
+# Copy to <run>/spec.yaml. Text trunk of HYV4VLForConditionalGeneration only.
+# This RTN example needs no calibration data. Set inference resources on the CLI.
+base:
+  template: auto
+  model_path: /path/to/bf16
+  save_root: checkpoints
+  calibrate:
+    args:
+      hy4_text_only: true
+  num_workers: 8
+variants:
+  grid:
+    groups:
+      linear_mxfp8: {algorithm: rtn}
+      moe_fp8:
+        algorithm: rtn
+        alpha_list: [0.95, 1.0, 1.05]
