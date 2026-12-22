@@ -22,6 +22,12 @@ def mse_loss(y_pred: torch.Tensor, y_real: torch.Tensor, reduction: str = "mean"
             f"({y_pred.shape} and {y_real.shape})"
         )
 
+    # Upcast before squaring: a finite FP16 residual can overflow even
+    # when the mean over the whole activation is small.
+    if y_pred.dtype == torch.float16:
+        y_pred = y_pred.float()
+    if y_real.dtype == torch.float16:
+        y_real = y_real.float()
     mse = (y_pred - y_real) ** 2
 
     if reduction == "mean":
@@ -70,6 +76,11 @@ def snr_loss(y_pred: torch.Tensor, y_real: torch.Tensor, reduction: str = "mean"
     y_pred = y_pred.flatten(start_dim=1)
     y_real = y_real.flatten(start_dim=1)
 
+    # Both the squares and the sums of signal and noise need the wider range.
+    if y_pred.dtype == torch.float16:
+        y_pred = y_pred.float()
+    if y_real.dtype == torch.float16:
+        y_real = y_real.float()
     noise_power = torch.pow(y_pred - y_real, 2).sum(dim=-1)
     signal_power = torch.pow(y_real, 2).sum(dim=-1)
     snr = (noise_power) / (signal_power + 1e-7)
