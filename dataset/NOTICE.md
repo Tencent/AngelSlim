@@ -1,11 +1,20 @@
-# Public evaluation data: sources and terms
+# Dataset sources and terms
 
-The data below is provided for evaluation. The code license does not replace the
-license of each source. `question_id` is the zero-based row number within each
-AngelSlim file. The JSONL conversion puts the user input in `turns` and any
-reference answer in a separate `reference` list. No model predictions are included.
+The code license does not replace the license of each data source.
 
-## ARC-Challenge
+## ShareGPT
+
+The copyright of this dataset belongs to the original creators or platforms of [sharegpt_gpt4](https://huggingface.co/datasets/shibing624/sharegpt_gpt4). It is provided solely for academic research purposes and non-commercial use. If there are any copyright infringements, please contact us for removal.
+
+（数据版权归原数据集[sharegpt_gpt4](https://huggingface.co/datasets/shibing624/sharegpt_gpt4)创作者或平台所有，仅供学术研究使用，非商业用途，如有侵权，请联系我们进行删除。）
+
+## Evaluation datasets
+
+In the bundled evaluation files, `question_id` is the zero-based row number.
+The JSONL conversion puts the user input in `turns` and any reference answer
+in a separate `reference` list. No model predictions are included.
+
+### ARC-Challenge
 
 [ARC-Challenge](arc_challenge/question.jsonl) is adapted from the first 80 rows of
 [AI2 ARC, ARC-Challenge validation](https://huggingface.co/datasets/allenai/ai2_arc/tree/210d026faf9955653af8916fad021475a3f00453/ARC-Challenge).
@@ -16,7 +25,7 @@ The source and this adaptation are licensed under
 Option order and source IDs are preserved. Options are displayed with consecutive
 letters and the reference is mapped by position. This is not the ARC-Easy split.
 
-## MIT-licensed data
+### MIT-licensed data
 
 - [MMLU-Pro](mmlu_pro/question.jsonl), TIGER-Lab, Yubo Wang et al.,
   [MMLU-Pro](https://arxiv.org/abs/2406.01574).
@@ -54,7 +63,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## Apache-2.0 question sets
+### Apache-2.0 question sets
 
 - [AA-LCR](aa_lcr/question.jsonl), Artificial Analysis Team, 2025.
   All 100 questions from [AA-LCR v1.1](https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR/tree/9a77ef56b717057ade24ceab4d273712a0b4f19e).
@@ -70,7 +79,7 @@ SOFTWARE.
 
 See the [Apache License, Version 2.0](../LICENSE).
 
-## Local-only data
+### Local-only data
 
 [MathArena Apex 2025](apex_2025/README.md) is **not distributed** here. The local
 import is intended only for uses permitted by its CC BY-NC-SA 4.0 license.
