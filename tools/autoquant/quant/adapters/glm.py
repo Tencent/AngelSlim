@@ -10,5 +10,5 @@ class GLM(Adapter):
         if self.vision:
             return super().default_template()
         if self.moe:
-            return "configs/glm5/ptq/mixed/glm_moe_fp8_nvfp4.yaml"
+            return "configs/glm5/ptq/mixed/glm5_fp8_nvfp4_gptq.yaml"
         return "configs/glm4/fp8_dynamic/glm4_6-fp8_dynamic.yaml"

@@ -3,7 +3,6 @@
 
 """CPU-only scoring regressions. No weights, network, torch or vLLM required."""
 
-import argparse
 import contextlib
 import io
 import json
@@ -19,21 +18,19 @@ from unittest.mock import patch
 
 import numpy as np
 
+from evaluation import vllm_options
+from evaluation.data_utils import model_id, read_json, write_json
 from tools.autoquant.check_runtime import inspect_config
+from tools.autoquant.expctl import variant_name
 from tools.autoquant.judger import (
     build_val_set,
     emulation,
     engine,
     execution,
+    gen_sensitivity,
     kl_score,
     metrics,
     report,
-)
-from tools.autoquant.judger.artifacts import (
-    model_id,
-    read_json,
-    variant_name,
-    write_json,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -42,8 +39,13 @@ ROOT = Path(__file__).resolve().parents[2]
 def logprobs(*distributions):
     result = [None]
     for probs in distributions:
-        result.append({i: SimpleNamespace(logprob=math.log(p)) for i, p in enumerate(probs)})
+        items = probs.items() if isinstance(probs, dict) else enumerate(probs)
+        result.append({i: SimpleNamespace(logprob=math.log(p)) for i, p in items})
     return result
+
+
+def topk(*rows):
+    return metrics.topk_arrays(logprobs(*rows), 2)
 
 
 def observed(backend="EMULATION"):
@@ -54,15 +56,19 @@ def observed(backend="EMULATION"):
     return {"engine": "vllm", "workers": [execution.rank_profile(model, set())]}
 
 
-class Metrics(unittest.TestCase):
-    def test_expert_probe_preserves_the_legacy_option(self):
-        parser = argparse.ArgumentParser()
-        emulation.add_expert_probe(parser)
-        self.assertFalse(parser.parse_args([]).expert_emulation)
-        for flag in ("--expert-emulation", "--nvfp4-emulation"):
-            self.assertTrue(parser.parse_args([flag]).expert_emulation)
-        self.assertNotIn("--nvfp4-emulation", parser.format_help())
+def bf16_result(samples):
+    method = type("UnquantizedLinearMethod", (), {})()
+    model = SimpleNamespace(named_modules=lambda: [("x", SimpleNamespace(quant_method=method))])
+    return {
+        "reference_id": "ref",
+        "model_id": "base",
+        "protocol": {"tie_break": metrics.TIE_BREAK, "max_tail": 0.1},
+        "execution": {"engine": "vllm", "workers": [execution.rank_profile(model, set())]},
+        "samples": samples,
+    }
 
+
+class Metrics(unittest.TestCase):
     def test_registered_architecture_can_still_have_an_unsupported_config(self):
         def load(path, trust_remote_code):
             self.assertFalse(trust_remote_code)
@@ -77,12 +83,12 @@ class Metrics(unittest.TestCase):
             self.assertIn("unsupported config", result["config_error"])
 
     def test_explicit_model_runner_selection_is_part_of_the_protocol(self):
-        with patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "0"}):
-            first = observed()
-        with patch.dict(os.environ, {"VLLM_USE_V2_MODEL_RUNNER": "1"}):
-            other = observed()
-        with self.assertRaisesRegex(ValueError, "different actual"):
-            execution.require_same(first, other, "BF16 repeat")
+        for flag in ("VLLM_USE_V2_MODEL_RUNNER", "VLLM_ENABLE_V1_MULTIPROCESSING"):
+            with self.subTest(flag=flag), patch.dict(os.environ, {flag: "0"}):
+                first = observed()
+                os.environ[flag] = "1"
+                with self.assertRaisesRegex(ValueError, "different actual"):
+                    execution.require_same(first, observed(), "BF16 repeat")
 
     def test_ties_use_token_id_even_at_the_cutoff(self):
         tied = {tok: SimpleNamespace(logprob=-math.log(3)) for tok in (89, 15, 2)}
@@ -104,9 +110,9 @@ class Metrics(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete worker"):
             execution.validate(incomplete)
         with self.assertRaisesRegex(ValueError, "every rank"):
-            emulation.verify_expert_worker(emulated, "worker.PerTokenWorker")
+            execution.check_expert_scales(emulated["workers"][0], {"NVFP4": "per_token"})
         with self.assertRaisesRegex(ValueError, "every rank"):
-            emulation.verify_expert_worker(marlin, "worker.StaticWorker")
+            execution.check_expert_scales(marlin["workers"][0], {"NVFP4": "static"})
 
     def test_effective_activation_and_model_specific_linear_methods(self):
         base = type("UnquantizedLinearMethod", (), {})
@@ -176,8 +182,8 @@ class Metrics(unittest.TestCase):
             metrics.quality(dict(result, protocol={}))
 
     def test_first_position_excluded_and_entropy_weights_high_entropy_more(self):
-        ref = metrics.topk_arrays(logprobs([0.9, 0.1], [0.6, 0.4]), 2)
-        cand = metrics.topk_arrays(logprobs([0.1, 0.9], [0.6, 0.4]), 2)
+        ref = topk([0.9, 0.1], [0.6, 0.4])
+        cand = topk([0.1, 0.9], [0.6, 0.4])
         self.assertEqual(metrics.score_sample(ref, ref)["fkl"], 0)
         out = metrics.score_sample(ref, cand)
         self.assertEqual(out["positions"], 2)
@@ -187,8 +193,8 @@ class Metrics(unittest.TestCase):
         self.assertAlmostEqual(out["ent_w_top1_flip"], entropy[0] / entropy.sum())
 
     def test_support_union_discards_extra_target_and_crosses_chunk_boundary(self):
-        ref = metrics.topk_arrays(logprobs(*([[0.6, 0.3, 0.1]] * 257)), 2)
-        cand = metrics.topk_arrays(logprobs(*([[0.1, 0.3, 0.6]] * 257)), 2)
+        ref = topk(*([[0.6, 0.3, 0.1]] * 257))
+        cand = topk(*([[0.1, 0.3, 0.6]] * 257))
         out = metrics.score_sample(ref, cand)
         self.assertAlmostEqual(out["fkl"], 0.5 * math.log(6), places=6)
         self.assertAlmostEqual(out["ref_tail"], 0.1)
@@ -199,9 +205,172 @@ class Metrics(unittest.TestCase):
         for bad in ([None], [None, {}], logprobs([1]), logprobs([0.2, float("nan")])):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 metrics.topk_arrays(bad, 2)
-        ref = metrics.topk_arrays(logprobs([0.5, 0.5]), 2)
+        ref = topk([0.5, 0.5])
         with self.assertRaises(ValueError):
             metrics.score_sample(ref, {**ref, "ids": ref["ids"][:0]})
+
+
+class Diagnostics(unittest.TestCase):
+    def test_targets_include_last_token_and_exclude_unpredicted_first(self):
+        ref = topk({1: 0.6, 2: 0.3}, {0: 0.4, 1: 0.5}, {3: 0.7, 0: 0.2})
+        cand = topk({1: 0.4, 2: 0.5}, {0: 0.6, 2: 0.3}, {3: 0.8, 2: 0.1})
+        # Only the middle target is missing on the candidate side. Its loss
+        # uses half the tail (V-k=2), not the full mass on the support union.
+        row = metrics.score_sample(ref, cand, [2, 1, 1, 3], 4)
+        self.assertEqual(row["positions"], 3)
+        self.assertEqual(row["covered_positions"], 2)
+        self.assertEqual(row["target_in_topk"], 1)
+        self.assertAlmostEqual(row["coverage"], 2 / 3)
+        self.assertAlmostEqual(row["nll"], -math.log(0.4 * 0.05 * 0.8) / 3, places=6)
+        self.assertAlmostEqual(row["nll_ref"], -math.log(0.6 * 0.5 * 0.7) / 3)
+        self.assertAlmostEqual(row["nll_cov"], -math.log(0.4 * 0.8) / 2)
+        self.assertAlmostEqual(row["nll_ref_cov"], -math.log(0.6 * 0.7) / 2)
+        self.assertAlmostEqual(row["dnll"], row["nll_cov"] - row["nll_ref_cov"])
+        for key in metrics.NLL_FIELDS:
+            self.assertAlmostEqual(row[key.replace("nll", "ppl")], math.exp(row[key]))
+        for targets, vocab in (([1, 1, 3], 4), ([2, 1, 1, 4], 4), ([2, 1, 1, 2], 3)):
+            with self.assertRaises(ValueError):
+                metrics.score_sample(ref, cand, targets, vocab)
+
+    def test_zero_coverage_is_missing_and_ppl_is_exp_of_macro_nll(self):
+        dist = topk({1: 0.75, 0: 0.2, 2: 0.05})
+        samples = [
+            dict(metrics.score_sample(dist, dist, [0, label], 3), source=src, id=i)
+            for i, (label, src) in enumerate(((0, "a"), (1, "a"), (2, "b")))
+        ]
+        self.assertEqual(samples[-1]["coverage"], 0)
+        self.assertIsNone(samples[-1]["nll_cov"])
+        self.assertIsNone(samples[-1]["ppl_ref_cov"])
+        totals = metrics.summarize(samples)
+        self.assertIsNone(totals["mean_b"]["dnll"])
+        self.assertAlmostEqual(totals["mean_a"]["ppl_cov"], 1 / math.sqrt(0.75 * 0.2), places=6)
+        self.assertAlmostEqual(totals["mean"]["ppl_cov"], totals["mean_a"]["ppl_cov"])
+        self.assertEqual(totals["mean"]["covered_samples"], 2)
+        self.assertEqual(totals["mean"]["dnll"], 0)
+        json.dumps(totals, allow_nan=False)
+
+    def test_stable_fkl_is_independent_and_finite_across_chunks(self):
+        for p, q in ((0.4, 0.4), (0.5, 0.500001), (0.99, 0.015), (0.1, 1e-280)):
+            ref, cand = (topk(*([{0: prob, 1: 1 - prob}] * 257)) for prob in (p, q))
+            out = metrics.score_sample(ref, cand)
+            self.assertGreaterEqual(out["fkl_stable"], 0)
+            self.assertAlmostEqual(out["fkl_stable"], out["fkl"], places=11)
+            self.assertLess(out["fkl_formula_err"], 1e-11)
+            json.dumps(out, allow_nan=False)
+        p, q = np.array([0.5, 0.5]), np.array([0.5 + 1e-10, 0.5 - 1e-10])
+        self.assertAlmostEqual(metrics._stable_kl(p, q, np.log(p / q)) / 2e-20, 1, places=5)
+
+    def test_diagnostics_pair_only_the_same_model_and_never_reach_frontier(self):
+        dist = topk({0: 0.5, 1: 0.5})
+        row = dict(metrics.score_sample(dist, dist, [1, 0], 2), source="local", id="a")
+        base = dict(bf16_result([row]), bf16_control=True)
+        worker = base["execution"]["workers"][0]
+        modes = {"routed_expert_mxfp8": "w"}
+        probe = {"modes": modes, "modules": 2, "layout": "layer1", "algorithm": "block_mxfp8"}
+        actual = dict(base["execution"], workers=[dict(worker, ablation=probe)])
+        test = dict(
+            base, bf16_control=False, diagnostic_only=True, ablation=modes, execution=actual
+        )
+        with self.assertRaisesRegex(ValueError, "ablation"):
+            report.compare({"test": test}, base)
+        tables = report.compare({"test": test}, base, ablation=True)
+        self.assertFalse(tables["overall"][0]["frontier"])
+        self.assertEqual(tables["overall"][0]["paired_fkl"]["delta"], 0)
+        text = report.render(tables, "ref")
+        for key in ("ppl_cov", "dnll", "coverage", "fkl_formula_err", "diagnostics only"):
+            self.assertIn(key, text)
+        with self.assertRaisesRegex(ValueError, "same on-disk"):
+            report.compare({"test": dict(test, model_id="other")}, base, ablation=True)
+        with self.assertRaisesRegex(ValueError, "worker ablation evidence"):
+            report.compare({"test": dict(test, execution=base["execution"])}, base, ablation=True)
+        different = dict(worker, ablation=dict(probe, layout="layer2"))
+        other = dict(test, execution=dict(actual, workers=[different]))
+        with self.assertRaisesRegex(ValueError, "ablation targets"):
+            report.compare({"test": test, "other": other}, base, ablation=True)
+        with self.assertRaisesRegex(ValueError, "one runtime QDQ axis"):
+            report.compare(
+                {"test": dict(test, kernels={"mxfp8_linear_qdq": True})},
+                base,
+                ablation=True,
+            )
+
+
+class Sensitivity(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.kl = self.work / "kl"
+        self.anchor = self.kl / "kl_base.json"
+        self.base = bf16_result(
+            [
+                {
+                    "source": topic,
+                    "id": str(i),
+                    "fkl": value,
+                    "ent_w_top1_flip": value,
+                    "ref_tail": 0.01,
+                    "cand_tail": 0.02,
+                }
+                for topic in ("code", "reasoning")
+                for i, value in enumerate((0.25, 0.5))
+            ]
+        )
+        self.worker = self.base["execution"]["workers"][0]
+        write_json(self.anchor, self.base)
+
+    def test_layer_block_and_imported_reports_keep_provenance_separate(self):
+        samples = [dict(row, fkl=0.25) for row in reversed(self.base["samples"])]
+        for variant in ("spl2_l03", "skip08_11", "other"):
+            write_json(self.kl / f"kl_{variant}.json", dict(self.base, samples=samples))
+        md = self.work / "linear.md"
+        md.write_text(
+            "### reasoning\n| group | n | ΔFKL | Δflip |\n|---|---|---|---|\n"
+            "| attn | 2 | **-0.02 (-2.5)** | n/a |\n",
+            encoding="utf-8",
+        )
+        gen_sensitivity.main(
+            ["--kl-dir", str(self.kl), "--base-kl", str(self.anchor), "--sensitivity-md", str(md)]
+        )
+        layer = read_json(self.kl / "sens_per_layer.json")
+        self.assertEqual([t["name"] for t in layer["tables"]], ["code", "reasoning"])
+        self.assertEqual(layer["tables"][0]["rows"][0][:2], [3, 2])
+        block = read_json(self.kl / "sens_block4.json")["tables"][0]["rows"][0]
+        self.assertEqual(block[:4], ["skip08_11", "08-11", 2, 0.25])
+        self.assertEqual(block[4], {"val": -0.125, "t": -1.0})
+        manual = read_json(self.kl / "sens_linear_ablation.json")
+        self.assertTrue(manual["diagnostic_only"])
+        self.assertNotIn("reference_id", manual)
+        self.assertEqual(
+            manual["tables"][0]["rows"][0], ["attn", 2, {"val": -0.02, "t": -2.5}, None]
+        )
+        md.write_text("### invalid\n|a|b|d|\n|---|---|---|\n|x|1|NaN|\n")
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            gen_sensitivity.import_linear_tables(md)
+
+    def test_runtime_probes_need_matching_targets_and_are_not_recipe_tables(self):
+        for axis, value, output in (
+            ("routed_expert_mxfp8", "wa", "linear"),
+            ("moe_ablate_proj", ["down"], "moe"),
+            ("moe_mxfp4_proj", ["gate", "up"], "moe"),
+        ):
+            modes = {axis: value}
+            evidence = {"modes": modes, "modules": 2, "layout": "matched", "algorithm": "test"}
+            worker = dict(self.worker, ablation=evidence)
+            probe = dict(
+                self.base,
+                diagnostic_only=True,
+                ablation=modes,
+                execution={"engine": "vllm", "workers": [worker]},
+            )
+            folder = self.work / output
+            write_json(folder / "kl_probe.json", probe)
+            gen_sensitivity.sensitivity(folder, self.anchor, folder, ablation=True)
+            result = read_json(folder / f"sens_{output}_ablation.json")
+            self.assertTrue(result["diagnostic_only"])
+            self.assertEqual(result["ablation_axis"], axis)
+            self.assertEqual(result["tables"][0]["rows"][0][0], "probe")
+            self.assertFalse((folder / "sens_variants.json").exists())
 
 
 class LocalFiles(unittest.TestCase):
@@ -275,7 +444,7 @@ class LocalFiles(unittest.TestCase):
         for name in ("one.safetensors", "two.safetensors"):
             with (model / name).open("wb") as stream:
                 stream.truncate(1024**3 + 1)  # sparse files; no actual model or allocation
-        with patch("tools.autoquant.judger.artifacts._sha256", side_effect=AssertionError):
+        with patch("evaluation.data_utils._sha256", side_effect=AssertionError):
             before = model_id(model)
             os.utime(model / "one.safetensors", (1000, 1000))
             self.assertNotEqual(model_id(model), before)
@@ -287,18 +456,27 @@ class LocalFiles(unittest.TestCase):
         write_json(model / "config.json", {"text_config": {"quantization_config": config}})
         args = SimpleNamespace(model=model, mxfp8_linear_qdq=False, linear_backend="triton")
         with patch.dict(sys.modules, {"vllm.config": SimpleNamespace(KernelConfig=dict)}):
-            for backend, worker in (
-                ("emulation", "StaticWorker"),
-                ("emulation_pertoken", "PerTokenWorker"),
+            for backend, scale in (
+                ("emulation", "static"),
+                ("emulation_pertoken", "per_token"),
             ):
                 args.moe_backend = backend
                 options = engine.kernel_options(args)
                 self.assertEqual(options["kernel_config"]["moe_backend"], "auto")
                 self.assertEqual(options["kernel_config"]["linear_backend"], "triton")
-                self.assertTrue(options["worker_cls"].endswith("." + worker))
+                self.assertEqual(
+                    options["worker_cls"],
+                    "tools.autoquant.judger.emulation.experts.EmulationWorker",
+                )
+                self.assertEqual(
+                    options["additional_config"]["autoquant_experts"], {"NVFP4": scale}
+                )
                 self.assertEqual(engine.requested_kernels(args)["moe_backend"], backend)
+            args.moe_backend = "auto"
+            self.assertNotIn("additional_config", engine.kernel_options(args))
             group["targets"] = [r"re:.*\.mlp\.shared_experts\..*"]
             write_json(model / "config.json", {"quantization_config": config})
+            args.moe_backend = "emulation_pertoken"
             with self.assertRaisesRegex(ValueError, "routed experts"):
                 engine.kernel_options(args)
 
@@ -309,9 +487,7 @@ class LocalFiles(unittest.TestCase):
         write_json(model / "config.json", {"text_config": {"quantization_config": quant}})
         empty = SimpleNamespace(collective_rpc=lambda *args: [0, 0])
         with self.assertRaisesRegex(ValueError, "no MXFP8"):
-            emulation.install(empty, model)
-        with self.assertRaisesRegex(ValueError, "coverage mismatch"):
-            emulation.verify(empty, [2, 2])
+            emulation.install_linear_qdq(empty, model)
         with self.assertRaisesRegex(ValueError, "linear-backend"):
             engine.kernel_options(SimpleNamespace(mxfp8_linear_qdq=True, linear_backend="auto"))
 
@@ -336,7 +512,7 @@ class LocalFiles(unittest.TestCase):
 
         with (
             patch.dict(os.environ),
-            patch.object(kl_score.engine, "version", return_value="test"),
+            patch.object(vllm_options, "version", return_value="test"),
             patch.object(kl_score.engine, "prefill", side_effect=prefill),
             contextlib.redirect_stderr(io.StringIO()),
         ):
@@ -345,10 +521,32 @@ class LocalFiles(unittest.TestCase):
                 run("score", quant)
             bf16 = read_json(run("score", base, "--bf16"))
             self.assertEqual(bf16["mean"]["fkl"], 0)
-            summary = read_json(run("score", quant))
+            self.assertEqual(
+                bf16["protocol"]["options"]["worker_extension_cls"],
+                "tools.autoquant.judger.emulation.LinearQDQWorker",
+            )
+            score_path = run("score", quant)
+            summary = read_json(score_path)
             self.assertEqual(summary["name"], "mixed")
             self.assertEqual(summary["mean_science"]["top1_flip"], 1)
             self.assertEqual(summary["mean_logic"]["ent_w_top1_flip"], 1)
+            with patch.object(kl_score.engine, "prefill", side_effect=AssertionError):
+                self.assertEqual(run("score", quant, "--skip-done"), score_path)
+                for change in (
+                    {"model_id": "different"},
+                    {"reference_id": "other"},
+                    {"kernels": {}},
+                    {"mean": {}},
+                    {"samples": summary["samples"][:-1]},
+                ):
+                    write_json(score_path, {**summary, **change})
+                    with self.subTest(field=next(iter(change))), self.assertRaises(SystemExit):
+                        run("score", quant, "--skip-done")
+                write_json(score_path, summary)
+                with self.assertRaises(SystemExit):
+                    run("score", base, "--bf16", "--skip-done")
+                with self.assertRaises(SystemExit):
+                    run("score", quant, "--linear-act-probe", "--name", "no_targets")
             check = self.work / "baseline/ref/self_check.json"
             valid = read_json(check)
             for change in ({"model_id": "stale"}, {"mean": {"fkl": 1e-5, "top1_flip": 0}}):
@@ -362,7 +560,7 @@ class LocalFiles(unittest.TestCase):
             for key in ("VLLM_BITWISE", "VLLM_BATCH_INVARIANT"):
                 with patch.dict(os.environ, {key: "changed"}), self.assertRaises(SystemExit):
                     run("score", quant)
-            with patch.object(kl_score.engine, "runtime", return_value={"vllm": "other"}):
+            with patch.object(vllm_options, "runtime", return_value={"vllm": "other"}):
                 with self.assertRaises(SystemExit):
                     run("score", quant)
             distort = True

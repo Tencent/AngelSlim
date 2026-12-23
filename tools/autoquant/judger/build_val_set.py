@@ -15,7 +15,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.autoquant.judger.artifacts import atomic_output  # noqa: E402
+from evaluation.data_utils import atomic_output  # noqa: E402
 
 
 def validation_path(path):

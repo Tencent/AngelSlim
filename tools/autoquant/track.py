@@ -12,15 +12,15 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.autoquant.benchmarks.results import compare, task_verdict  # noqa: E402
-from tools.autoquant.judger import execution  # noqa: E402
-from tools.autoquant.judger import metrics as kl_metrics  # noqa: E402
-from tools.autoquant.judger.artifacts import (  # noqa: E402
+from evaluation.data_utils import (  # noqa: E402
     atomic_output,
     model_id,
     read_json,
     write_json,
 )
+from tools.autoquant.benchmarks.results import compare, task_verdict  # noqa: E402
+from tools.autoquant.judger import execution  # noqa: E402
+from tools.autoquant.judger import metrics as kl_metrics  # noqa: E402
 from tools.autoquant.judger.report import collect  # noqa: E402
 
 
@@ -100,6 +100,7 @@ def snapshot(run, baseline_path=None, cache=None):
     names.update(evaluations)
     names.update(scores)
     rows = {}
+    eligible = []
     for name in sorted(names):
         state = states.get(name, {})
         stage = state.get("stage", "untracked")
@@ -118,7 +119,7 @@ def snapshot(run, baseline_path=None, cache=None):
         if stage == "failed":
             row["verdict"] = "failed"
             continue
-        if kl and (kl.get("diagnostic_only") or kl.get("ablation")):
+        if kl and execution.is_diagnostic(kl):
             row["reason"] = "runtime QDQ diagnostic, not an exported candidate"
             continue
         if stage not in ("untracked", "done"):
@@ -160,13 +161,19 @@ def snapshot(run, baseline_path=None, cache=None):
                 row["verdict"] = task_verdict(row["tasks"])
             if row["verdict"] == "unassessed":
                 row["reason"] = "missing allowed_drop"
+            elif row["verdict"] == "pass":
+                # Standalone evaluations can report scores without certifying a PTQ export.
+                if stage != "done" or manifest is None:
+                    row["reason"] = "selection requires a completed run and its PTQ manifest"
+                else:
+                    eligible.append(name)
         except (ValueError, KeyError, OSError, TypeError) as exc:
             row.update(verdict="incomparable", reason=str(exc))
     return {
         "group": run.name,
         "baseline": tasks,
         "variants": rows,
-        "eligible": [name for name, row in rows.items() if row["verdict"] == "pass"],
+        "eligible": eligible,
     }
 
 

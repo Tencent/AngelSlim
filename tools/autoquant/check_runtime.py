@@ -14,8 +14,6 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.autoquant.judger import emulation  # noqa: E402
-
 
 def inspect_config(model, supported, get_config, *, hy4_text_only=False):
     """Registry and checkpoint parser support are distinct requirements."""
@@ -33,7 +31,7 @@ def inspect_config(model, supported, get_config, *, hy4_text_only=False):
     try:
         kwargs = {}
         if hy4_text_only:
-            from angelslim.compressor.quant.vllm_calib.hy4_text import text_options
+            from tools.autoquant.quant.adapters.hy4 import text_options
 
             info["hy4_text_options"] = text_options(model)
             kwargs["hf_overrides_kw"] = info["hy4_text_options"]["hf_overrides"]
@@ -77,7 +75,7 @@ def main(argv=None):
     )
     parser.add_argument("--cuda", action="store_true", help="also run one BF16 matmul on CUDA:0")
     parser.add_argument("--hy4-text-only", action="store_true", help="opt into HY V4 VL text mode")
-    emulation.add_expert_probe(parser)
+    parser.add_argument("--expert-emulation", action="store_true", help="check worker imports")
     args = parser.parse_args(argv)
     if args.hy4_text_only and not args.model:
         parser.error("--hy4-text-only requires --model")
@@ -123,7 +121,9 @@ def main(argv=None):
         importlib.import_module("lm_eval.models.vllm_causallms")
         importlib.import_module("angelslim.compressor.quant.vllm_calib.hessian")
         if args.expert_emulation:
-            result["per_token_experts"] = emulation.probe_expert_worker()
+            from tools.autoquant.judger.emulation import probe_expert_worker
+
+            result["per_token_experts"] = probe_expert_worker()
     except (ImportError, AttributeError, ValueError, KeyError, OSError, RuntimeError) as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     ok = "error" not in result and all(

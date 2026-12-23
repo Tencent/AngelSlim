@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Generate local PTQ candidates from an HF checkpoint, a template and a search spec."""
+"""Copy a PTQ template into a local run, optionally expanding a batch search spec."""
 
 import argparse
 import copy
@@ -16,20 +16,21 @@ ROOT = Path(__file__).resolve().parents[3]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from tools.autoquant.expctl import variant_name  # noqa: E402
 from tools.autoquant.quant.adapters.base import EXPERT, TRUNK  # noqa: E402
 from tools.autoquant.quant.formats import PACKED_FIELDS  # noqa: E402
 from tools.autoquant.quant.recipe import (  # noqa: E402
     CALIB_ARGS,
     allowed,
     calibration,
+    calibration_args,
     profile,
     verify,
 )
 
 
 def check_name(name):
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
-        raise ValueError(f"invalid variant name {name!r}")
+    variant_name(name)
     if name in {
         "configs",
         "calibration",
@@ -125,7 +126,7 @@ def base_config(base, folder, model, data, adapter, index):
     calib = dict(base.get("calibrate", {}))
     allowed(calib, {"tp_size", "max_num_seqs", "args"}, "base.calibrate")
     extra = calib.pop("args", {})
-    allowed(extra, CALIB_ARGS, "calibrate.args")
+    allowed(extra, CALIB_ARGS | adapter.calibration_keys, "calibrate.args")
     # Resource settings and cache locations belong to this run, not the template.
     runtime = comp.setdefault("calibrate", {})
     runtime.pop("stats_dir", None)
@@ -136,40 +137,53 @@ def base_config(base, folder, model, data, adapter, index):
     args = runtime.setdefault("args", {})
     if args.get("dp_size") == 1:
         del args["dp_size"]
-    allowed(args, CALIB_ARGS | {"modules", "enable_mtp"}, "template calibrate.args")
     args.update(extra)
     quant["num_workers"] = base.get("num_workers", quant.get("num_workers", 1))
     quant.setdefault("ignore_layers", [])
-    if template == "auto" and adapter.family == "hy4" and args.get("hy4_text_only") is True:
+    text_only = args.get("language_model_only", args.get("hy4_text_only"))
+    if template == "auto" and adapter.family == "hy4" and text_only is True:
         adapter.prepare_text_only(cfg)
-    for value in (runtime["tp_size"], runtime["max_num_seqs"], quant["num_workers"]):
-        if type(value) is not int or value < 1:
-            raise ValueError("resource and sequence limits must be positive integers")
     return cfg
 
 
 def configure_collection(cfg, adapter, *, template=False):
+    """Use the same collector policy for hand-edited PTQ YAMLs and generated variants."""
     from angelslim.compressor.quant.ckpt_convert import (
         hessian_modules,
         spec_from_config,
     )
     from angelslim.utils.config_parser import SlimConfigParser
 
+    comp = cfg["compression"]
+    calib = comp.get("calibrate")
+    if calib is not None:
+        if comp["name"] == "PTQ":
+            raise ValueError("native PTQ does not take compression.calibrate")
+        calib["args"] = calibration_args(cfg, adapter)
     parsed = SlimConfigParser()._get_configs(cfg)
     backend, hessian, _ = calibration(parsed.compression_config)
+    if comp["quantization"]["name"] == "mixed":
+        workers = parsed.compression_config.quantization.num_workers
+        if type(workers) is not int or workers < 1:
+            raise ValueError("num_workers must be a positive integer")
     if backend == "vllm":
         if adapter.vision and not adapter.supports_images:
             raise ValueError(f"{adapter.model_type}: use a data-free VLM template")
-        args = cfg["compression"]["calibrate"]["args"]
+        if not calib:
+            raise ValueError("add compression.calibrate for vLLM calibration")
+        runtime = parsed.compression_config.calibrate
+        if any(type(n) is not int or n < 1 for n in (runtime.tp_size, runtime.max_num_seqs)):
+            raise ValueError("tp_size and max_num_seqs must be positive integers")
+        args = calib["args"]
         if hessian and not args.get("modules"):
             args["modules"] = hessian_modules(spec_from_config(parsed), include_act_stats=True)
     if template:
         return
     if backend == "none":
         cfg.pop("dataset", None)
-        cfg["compression"].pop("calibrate", None)
-    elif not Path(cfg["dataset"]["data_path"]).is_file():
-        raise ValueError("missing prepared data; supply --data or base.dataset.data_path")
+        comp.pop("calibrate", None)
+    elif not Path((cfg.get("dataset") or {}).get("data_path") or "").is_file():
+        raise ValueError("missing prepared data; set dataset.data_path or supply --data")
 
 
 def select_linear(params, names):
@@ -358,19 +372,33 @@ def generate(spec, folder, *, model=None, data=None, save_root=None, only=None, 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--spec", type=Path, required=True)
-    parser.add_argument("--template", help="override base.template (default: auto-detect)")
+    parser.add_argument("--spec", type=Path, help="optional batch spec with base and variants")
+    parser.add_argument("--template", help="PTQ YAML under configs/ (default: auto-detect)")
+    parser.add_argument("--name", help="single candidate name (default: anchor)")
     parser.add_argument("--model", type=Path)
     parser.add_argument("--data", type=Path)
     parser.add_argument("--save-root", type=Path)
-    parser.add_argument("--out-dir", type=Path, help="default: <spec directory>/configs")
-    parser.add_argument("--only", nargs="+")
+    parser.add_argument(
+        "--out-dir", type=Path, help="run configs/ directory; defaults beside --spec"
+    )
+    parser.add_argument("--only", nargs="+", help="select variants from --spec")
     parser.add_argument("--list", action="store_true", help="verify without writing")
     args = parser.parse_args()
     try:
-        folder = args.spec.resolve().parent
+        if args.spec:
+            if args.name:
+                parser.error("--name is for a single template; use --only with --spec")
+            folder = args.spec.resolve().parent
+            spec = yaml.safe_load(args.spec.read_text(encoding="utf-8"))
+        else:
+            if not args.model or not (args.out_dir or args.list):
+                parser.error("supply --model and --out-dir (or --list) for a single candidate")
+            if args.only:
+                parser.error("--only requires --spec")
+            folder = args.out_dir.resolve().parent if args.out_dir else Path.cwd()
+            spec = {"base": {}, "variants": {args.name or "anchor": {}}}
         configs = generate(
-            yaml.safe_load(args.spec.read_text(encoding="utf-8")),
+            spec,
             folder,
             model=args.model,
             data=args.data,

@@ -1,40 +1,18 @@
 # Copyright 2026 Tencent Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Describe *loaded* vLLM kernels, not the backend requested on the command line.
 
-The rank probe deliberately uses only Python attributes on an already loaded model.
-Readers and the CPU test suite do not need to import vLLM or torch.
-"""
+"""Inspect loaded kernels and compare observed execution across candidates or ablations."""
 
-from __future__ import annotations
-
-import os
 import re
 from collections import Counter
 
-if __package__:
-    from .artifacts import digest
-else:
-    from artifacts import digest
+from evaluation.data_utils import digest
+from evaluation.vllm_options import determinism
+
+from .emulation import expert_scales
 
 UNQUANTIZED = {"BF16", "FP16", "FP32"}
-
-
-def determinism():
-    settings = {
-        "bitwise": os.environ.get("VLLM_BITWISE"),
-        "batch_invariant": os.environ.get("VLLM_BATCH_INVARIANT"),
-        "precision_mode": os.environ.get("VLLM_PRECISION_MODE"),
-        "tf32_override": os.environ.get("NVIDIA_TF32_OVERRIDE"),
-        "cublas_workspace": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
-    }
-    # Runner selection can change prefill numerics even with identical seeds
-    # and attention backends. Keep default-runner cache keys backward compatible.
-    if "VLLM_USE_V2_MODEL_RUNNER" in os.environ:
-        settings["v2_model_runner"] = os.environ["VLLM_USE_V2_MODEL_RUNNER"]
-    if "VLLM_ENABLE_V1_MULTIPROCESSING" in os.environ:
-        settings["engine_multiprocessing"] = os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"]
-    return settings
+PROJECTION_PROBES = {"routed_expert_mxfp8", "moe_ablate_proj", "moe_mxfp4_proj"}
 
 
 def _class(obj):
@@ -184,7 +162,7 @@ def rank_profile(model, qdq_layers):
 
 
 def capture(llm, tp, *, quantized):
-    workers = llm.collective_rpc("autoquant_execution_profile")
+    workers = llm.collective_rpc("evaluation_kernel_profile")
     if not workers or len(workers) != tp:
         raise ValueError(f"missing worker kernel evidence (expected {tp} TP ranks)")
     for rank, worker in enumerate(workers):
@@ -265,9 +243,125 @@ def describe_run(execution):
     )
 
 
+def is_diagnostic(result):
+    """A worker probe must not become eligible if a summary flag was dropped."""
+    kernels = result.get("kernels")
+    actual = result.get("execution")
+    workers = actual.get("workers") if isinstance(actual, dict) else None
+    return bool(
+        result.get("diagnostic_only")
+        or result.get("ablation")
+        or (isinstance(kernels, dict) and kernels.get("moe_weight_only"))
+        or (
+            isinstance(workers, list)
+            and any(isinstance(w, dict) and w.get("ablation") for w in workers)
+        )
+    )
+
+
+def _contrast_axis(results):
+    axes = set()
+    requested = [r.get("kernels") or {} for r in results]
+    for item in results:
+        modes = item.get("ablation") or {}
+        if not isinstance(modes, dict) or len(modes) > 1:
+            raise ValueError("expected one runtime ablation per result")
+        axes.update(modes)
+    if len({r.get("mxfp8_linear_qdq", False) for r in requested}) > 1:
+        axes.add("linear_act")
+    if len({r.get("moe_weight_only") for r in requested}) > 1:
+        axes.add("moe_weight_only")
+    backends = {r.get("moe_backend", "auto") for r in requested}
+    if len(backends) > 1:
+        if backends != {"emulation", "emulation_pertoken"}:
+            raise ValueError("incomparable ablation: different requested MoE backends")
+        axes.add("moe_scale")
+    if len({r.get("linear_backend", "auto") for r in requested}) != 1:
+        raise ValueError("incomparable ablation: different requested Linear backends")
+    if len(axes) != 1 or not axes <= PROJECTION_PROBES | {
+        "linear_act",
+        "moe_weight_only",
+        "moe_scale",
+    }:
+        raise ValueError("compare exactly one runtime QDQ axis at a time")
+    return axes.pop()
+
+
+def _ablation_signature(worker, axis):
+    """Only the selected emulated rounding operation may change."""
+    physical = Counter()
+    for row in worker["layers"]:
+        kernel, precision, scale = row["kernel"], row["precision"], row["activation_scale"]
+        if (
+            axis in ("moe_weight_only", "moe_scale")
+            and row["kind"] == "moe"
+            and row["backend"] == "EMULATION"
+        ):
+            kernel = "emulation"
+            scale = None
+            if axis == "moe_weight_only":
+                precision = None
+        elif (
+            axis == "linear_act"
+            and row["kind"] == "linear"
+            and row["format"] == "MXFP8"
+            and "emulation" in kernel.lower()
+        ):
+            precision = scale = None
+        key = row["kind"], row["format"], row["method"], row["backend"], kernel, precision, scale
+        physical[key] += row["count"]
+    metadata = {k: v for k, v in worker.items() if k not in ("layout", "layers", "ablation")}
+    if axis in PROJECTION_PROBES:
+        metadata["layout"] = worker["layout"]
+    return physical, metadata
+
+
+def check_expert_scales(worker, expected):
+    """Verify all requested formats on this rank, including mixed and weight-only controls."""
+    for fmt, scale in expected.items():
+        bits = {"NVFP4": 4, "MXFP8": 8}[fmt]
+        precision = f"W{bits}A{16 if scale == 'none' else bits}"
+        layers = [r for r in worker["layers"] if r["kind"] == "moe" and r["format"] == fmt]
+        if not layers or any(
+            (r["backend"], r["precision"], r["activation_scale"])
+            != ("EMULATION", precision, scale)
+            for r in layers
+        ):
+            raise ValueError(f"{fmt} {scale} emulation was not active on every rank")
+
+
+def _check_rounding(item, worker, axis):
+    kernels = item.get("kernels") or {}
+    if axis == "linear_act":
+        enabled = kernels.get("mxfp8_linear_qdq", False)
+        expected = ("W8A8", "block") if enabled else ("W8A16", "none")
+        linears = [
+            row for row in worker["layers"] if row["kind"] == "linear" and row["format"] == "MXFP8"
+        ]
+        if not linears or any(
+            "emulation" not in row["kernel"].lower()
+            or (row["precision"], row["activation_scale"]) != expected
+            for row in linears
+        ):
+            raise ValueError("Linear ablation did not execute the requested rounding")
+    if axis in ("moe_weight_only", "moe_scale"):
+        formats = {
+            row["format"]
+            for row in worker["layers"]
+            if row["kind"] == "moe" and row["backend"] == "EMULATION"
+        }
+        if not formats:
+            raise ValueError("no matching emulated experts for this control")
+        expected = expert_scales(
+            formats, kernels.get("moe_backend"), kernels.get("moe_weight_only")
+        )
+        check_expert_scales(worker, expected)
+
+
 def check_candidates(results, *, ablation=False):
     """Compare like schemes across candidates, allowing intentional layer/format changes."""
     seen = {}
+    axis = _contrast_axis(results) if ablation else None
     for item in results:
         if item.get("bf16_control") and not ablation:
             continue
@@ -280,21 +374,19 @@ def check_candidates(results, *, ablation=False):
             if seen.setdefault(rank, worker["determinism"]) != worker["determinism"]:
                 raise ValueError("incomparable KL runs: worker determinism changed")
             if ablation:
-                # Only simulated rounding may differ. A different actual backend
-                # (including the BF16 portions of a mixed model) is not a control.
-                physical = Counter()
-                for row in worker["layers"]:
-                    kernel = row["kernel"]
-                    if row["kind"] == "moe" and row["backend"] == "EMULATION":
-                        kernel = "emulation"
-                    physical[row["kind"], row["format"], row["backend"], kernel] += row["count"]
+                _check_rounding(item, worker, axis)
                 key = ("ablation", rank)
-                metadata = {
-                    k: v for k, v in worker.items() if k not in ("layout", "layers", "ablation")
-                }
-                layout = (physical, metadata)
+                layout = _ablation_signature(worker, axis)
                 if seen.setdefault(key, layout) != layout:
                     raise ValueError("incomparable ablation: different actual kernels or clamps")
+                probe = worker.get("ablation")
+                modes = item.get("ablation") or {}
+                if probe or (modes and axis in PROJECTION_PROBES):
+                    if not probe or not modes or probe.get("modes") != modes:
+                        raise ValueError("missing or mismatched worker ablation evidence")
+                    target = (probe.get("modules"), probe.get("layout"), probe.get("algorithm"))
+                    if not all(target) or seen.setdefault(("probe", rank), target) != target:
+                        raise ValueError("different or incomplete ablation targets or algorithm")
                 continue
             for row in worker["layers"]:
                 if row["format"] in UNQUANTIZED:
@@ -310,3 +402,4 @@ def check_candidates(results, *, ablation=False):
         for key, identity in signatures.items():
             if seen.setdefault(key, identity) != identity:
                 raise ValueError(f"incomparable KL runs: effective kernels differ for {key}")
+    return axis

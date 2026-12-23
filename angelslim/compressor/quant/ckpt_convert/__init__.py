@@ -227,9 +227,10 @@ def spec_from_config(config):
     return spec
 
 
-def run_calibration(config, config_path):
+def run_calibration(config, config_path, *, model_check=None):
     """Stage 1: one vLLM forward collecting MoE absmax, plus Hessians when GPTQ needs them.
-    GPTQ runs vllm_calib.hessian_collect, RTN the lighter vllm_calib.calibrate."""
+    GPTQ runs vllm_calib.hessian_collect, RTN the lighter vllm_calib.calibrate.
+    The launcher can supply a trusted ``module:function`` check, never taken from YAML."""
     calib = config.compression_config.calibrate
     if calib is None or calib.backend != "vllm":
         print("calib stage: no compression.calibrate with backend vllm, skipping")
@@ -263,6 +264,8 @@ def run_calibration(config, config_path):
            "-c", config_path, "--model-path",
            (calib.args or {}).get("model_path") or config.model_config.model_path,
            "--image-embeds-dir", embeds]  # fmt: skip
+    if model_check:
+        cmd.extend(["--model-check", model_check])
     # Passed explicitly: the subprocess re-reads the YAML and would otherwise miss dirs
     # derived from a --save-path given on the command line.
     if hessian_dir:

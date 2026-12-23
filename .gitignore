@@ -21,6 +21,7 @@ outs/
 wandb/
 tools/results/
 /runs/
+/local-data/
 __pycache__/outputs/
 __pycache__/
 

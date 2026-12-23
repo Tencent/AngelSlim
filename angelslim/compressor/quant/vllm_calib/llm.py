@@ -14,7 +14,7 @@
 
 
 """vLLM engine helpers shared by the calibration and Hessian entry points: option parsing,
-MTP draft-model access, and the Hy4-VL JSONL -> prompts path.
+MTP draft-model access, and the VLM JSONL -> prompts path.
 
 MTP stat keys are remapped from the draft's own ``layers.{num_hidden_layers+i}`` to
 checkpoint form (``mtp_layers.{i}``). VLM images must be opened exactly as in
@@ -23,16 +23,20 @@ decode difference misses and re-enables the live ViT."""
 
 import argparse
 import json
+import math
 import os
 import platform
 import re
+from importlib import import_module
 
 __all__ = [
     "add_model_args",
     "apply_on_draft_model",
     "attention_backend",
     "build_prompts",
+    "check_loaded_model",
     "collector_hf_inputs",
+    "collector_options",
     "flatten_angelslim_yaml",
     "get_draft_model_from_worker",
     "hf_config",
@@ -52,8 +56,7 @@ def patch_hpc_version():
 
 
 def hf_config(model_path, hf_overrides=None, *, trust_remote_code=True):
-    """HF config via vLLM, whose registry knows model types (e.g. ``hy_v4_vl``) that the
-    installed transformers may not."""
+    """Resolve the same HF configuration as the installed vLLM engine."""
     from vllm.transformers_utils.config import get_config
 
     kwargs = {"hf_overrides_kw": hf_overrides} if hf_overrides else {}
@@ -66,19 +69,71 @@ def add_model_args(parser):
     parser.add_argument(
         "--hf-overrides", type=json.loads, help="Runtime HF config overrides (JSON)"
     )
-    store_true(parser, "--hy4-text-only", help="use the upstream HY V4 VL text path")
-    parser.add_argument("--bf16-expert-offload-gb", type=float, help="HY4 CPU GiB per GPU")
+    store_true(parser, "--trust-remote-code", help="allow custom model and tokenizer code")
+    store_true(parser, "--language-model-only", help="load only the text stack of a VLM")
+    parser.add_argument("--dtype", help="override vLLM compute dtype")
+    store_true(parser, "--enable-prefix-caching")
+    store_true(parser, "--async-scheduling")
+    store_true(parser, "--numa-bind")
+    parser.add_argument("--cpu-offload-gb", type=float, help="host memory budget per GPU in GiB")
+    parser.add_argument("--cpu-offload-params", nargs="+", help="parameter names to offload")
+    # No namespace attribute by default: parse_with_yaml must never import code from YAML.
+    parser.add_argument("--model-check", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+
+
+def collector_options(args):
+    """Forward explicit overrides only; preserve the engine's defaults for all other models."""
+    flags = (
+        "trust_remote_code",
+        "language_model_only",
+        "enable_prefix_caching",
+        "async_scheduling",
+        "numa_bind",
+    )
+    options = {
+        k: getattr(args, k)
+        for k in (*flags, "hf_overrides", "dtype")
+        if getattr(args, k, None) is not None
+    }
+    for key in flags:
+        if key in options and type(options[key]) is not bool:
+            raise ValueError(f"{key} must be a boolean")
+    budget = args.cpu_offload_gb
+    if budget is not None:
+        if type(budget) not in (int, float) or not math.isfinite(budget) or budget < 0:
+            raise ValueError("cpu_offload_gb must be a nonnegative number of GiB per GPU")
+        if budget:
+            options["cpu_offload_gb"] = budget
+    params = args.cpu_offload_params
+    if params is not None:
+        if (
+            not budget
+            or not isinstance(params, list)
+            or not params
+            or not all(isinstance(name, str) and name for name in params)
+        ):
+            raise ValueError("cpu_offload_params requires names and a positive cpu_offload_gb")
+        options["cpu_offload_params"] = params
+    return options
 
 
 def collector_hf_inputs(args, options):
-    """Resolve the same config as the engine; HY4 text mode uses built-in classes only."""
+    """Use the same overrides for preprocessing and engine construction."""
     from transformers import AutoTokenizer
 
-    overrides = options.get("hf_overrides", args.hf_overrides)
-    trust_remote_code = not options.get("language_model_only", False)
+    overrides = options.get("hf_overrides")
+    # Preserve the legacy HF default without enabling custom code for text-only runs.
+    trust_remote_code = options.get("trust_remote_code", not options.get("language_model_only"))
     config = hf_config(args.model_path, overrides, trust_remote_code=trust_remote_code)
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=trust_remote_code)
     return config, tokenizer
+
+
+def check_loaded_model(llm, args):
+    """Run the launcher's optional module-level check on each rank before attaching hooks."""
+    if check := getattr(args, "model_check", None):
+        module, name = check.split(":")
+        llm.apply_model(getattr(import_module(module), name))
 
 
 def attention_backend(model_path, override=None):
@@ -239,8 +294,8 @@ def load_records(data_path: str, num_samples: int) -> list:
 def load_rollout_prompts(args, tokenizer, image_pad_id):
     """Read rollout rows and reject images before either text-only collector opens them."""
     records = load_records(args.ptq_data_path, args.num_samples)
-    if getattr(args, "hy4_text_only", False) and any(row["images"] for row in records):
-        raise ValueError("HY4 text-only calibration cannot use images")
+    if getattr(args, "language_model_only", False) and any(row["images"] for row in records):
+        raise ValueError("language-model-only calibration cannot use images")
     image_dir = args.image_dir or os.path.join(
         os.path.dirname(os.path.abspath(args.ptq_data_path)), "images"
     )

@@ -18,16 +18,60 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.autoquant.judger import engine, execution, metrics, qdq  # noqa: E402
-from tools.autoquant.judger.artifacts import (  # noqa: E402
+from evaluation import vllm_options  # noqa: E402
+from evaluation.data_utils import (  # noqa: E402
     atomic_output,
     digest,
     model_id,
     read_json,
-    variant_name,
     write_json,
 )
+from tools.autoquant.expctl import variant_name  # noqa: E402
+from tools.autoquant.judger import engine, execution, metrics  # noqa: E402
 from tools.autoquant.judger.build_val_set import load_validation  # noqa: E402
+from tools.autoquant.judger.emulation import has_mxfp8_linear  # noqa: E402
+from tools.autoquant.judger.emulation.ablation import (  # noqa: E402
+    check_projection_support,
+    projections,
+)
+
+# The reference stores raw top-k arrays; only completed candidate scores depend
+# on the likelihood alignment and the projection rounding implementation.
+SCORE_VERSION = 2
+
+
+def check_completed(path, expected, samples):
+    """A queue restart can skip a verified measurement, never just an existing file."""
+    result = read_json(path)
+    if not isinstance(result, dict) or not isinstance(result.get("samples"), list):
+        raise ValueError(f"{path}: incomplete score file")
+    changed = [key for key, value in expected.items() if result.get(key) != value]
+    if changed:
+        raise ValueError(f"{path}: stale score ({', '.join(changed)}); use a new result name")
+    actual = result["execution"]
+    execution.validate(actual)
+    if len(actual["workers"]) != expected["protocol"]["options"]["tensor_parallel_size"]:
+        raise ValueError(f"{path}: incomplete worker evidence")
+    if execution.is_diagnostic(result) != expected["diagnostic_only"]:
+        raise ValueError(f"{path}: unexpected diagnostic mode")
+    if expected["diagnostic_only"]:
+        execution.check_candidates([result], ablation=True)
+    rows = result["samples"]
+    for row, sample in zip(rows, samples, strict=True):
+        if (
+            row["id"] != sample["id"]
+            or row["source"] != sample["source"]
+            or row["positions"] != len(sample["input_ids"]) - 1
+            or not all(
+                type(row[field]) in (int, float) and np.isfinite(row[field])
+                for field in (*metrics.PRIMARY, "nll", "coverage", "fkl_stable")
+            )
+        ):
+            raise ValueError(f"{path}: incomplete or misaligned sample")
+    if metrics.quality(result) != result.get("quality") or any(
+        result.get(key) != value for key, value in metrics.summarize(rows).items()
+    ):
+        raise ValueError(f"{path}: inconsistent score summary")
 
 
 def write_reference(path, metadata, rows):
@@ -65,13 +109,25 @@ def run(args):
     probe = {}
     if args.routed_expert_mxfp8:
         probe["routed_expert_mxfp8"] = args.routed_expert_mxfp8
-    if args.moe_ablate_proj:
+    if args.moe_ablate_proj or args.moe_mxfp4_proj:
         if quant:
-            raise ValueError("--moe-ablate-proj requires the unquantized reference checkpoint")
-        qdq.check_projection_support(config)
-        probe["moe_ablate_proj"] = args.moe_ablate_proj
+            raise ValueError(
+                "expert projection probes require the unquantized reference checkpoint"
+            )
+        check_projection_support(config, "mxfp4" if args.moe_mxfp4_proj else "nvfp4")
+        if args.moe_mxfp4_proj:
+            probe["moe_mxfp4_proj"] = args.moe_mxfp4_proj
+        else:
+            probe["moe_ablate_proj"] = args.moe_ablate_proj
     if args.moe_weight_only and not quant:
         raise ValueError("--moe-weight-only requires a packed expert checkpoint")
+    if args.linear_act_probe and not has_mxfp8_linear(model):
+        raise ValueError("activation probe requires exported MXFP8 Linear targets")
+    ablation = dict(probe)
+    if args.moe_weight_only:
+        ablation["moe_weight_only"] = args.moe_weight_only
+    if args.linear_act_probe:
+        ablation["linear_act"] = True
     if (args.mode == "ref" or args.bf16) and quant:
         raise ValueError("the reference must be an unquantized BF16 checkpoint")
     vocab = text.get("vocab_size") or config.get("vocab_size")
@@ -87,7 +143,7 @@ def run(args):
         "k": args.k,
         "vocab_size": vocab,
         "options": options,
-        "runtime": engine.runtime(),
+        "runtime": vllm_options.runtime(),
         "tie_break": metrics.TIE_BREAK,
         "max_tail": args.max_tail,
     }
@@ -130,7 +186,7 @@ def run(args):
     target = args.out / f"kl_{name}.json"
     if not args.bf16 and name == "bf16":
         raise ValueError("bf16 is reserved for the self-control")
-    if (probe or args.moe_weight_only) and target.exists():
+    if ablation and target.exists() and not args.skip_done:
         raise ValueError(f"diagnostic already exists: {target}; choose a new name")
     with np.load(cache, allow_pickle=False) as refs:
         meta = json.loads(str(refs["meta"]))
@@ -139,6 +195,19 @@ def run(args):
             raise ValueError(f"reference protocol changed ({', '.join(changed)}); rebuild ref")
         if model_id(meta["model"]) != meta["model_id"]:
             raise ValueError("reference checkpoint changed; rebuild ref and repeat the control")
+        identity_fields = {
+            "score_version": SCORE_VERSION,
+            "name": name,
+            "model": str(model),
+            "model_id": identity,
+            "reference_id": meta["id"],
+            "reference_model_id": meta["model_id"],
+            "protocol": protocol,
+            "kernels": {} if args.bf16 else engine.requested_kernels(args),
+            "bf16_control": args.bf16,
+            "diagnostic_only": bool(ablation),
+            "ablation": ablation,
+        }
         if args.bf16:
             if identity != meta["model_id"]:
                 raise ValueError("--bf16 must use the exact reference model")
@@ -154,6 +223,10 @@ def run(args):
                 protocol=protocol,
                 actual=meta.get("execution"),
             )
+            if args.skip_done and target.is_file():
+                check_completed(target, identity_fields, samples)
+                print(f"Reusing verified score: {target}")
+                return target
             if probe and not quant:
                 if identity != meta["model_id"]:
                     raise ValueError("runtime BF16 ablations must use the exact reference")
@@ -177,19 +250,9 @@ def run(args):
         if len(rows) != meta["count"]:
             raise ValueError("incomplete scoring pass")
     summary = {
-        "name": name,
-        "model": str(model),
-        "model_id": identity,
-        "reference_id": meta["id"],
-        "reference_model_id": meta["model_id"],
-        "protocol": protocol,
-        "kernels": {} if args.bf16 else engine.requested_kernels(args),
+        **identity_fields,
         "execution": observed,
         "quality": metrics.tail_check(rows, args.max_tail),
-        "bf16_control": args.bf16,
-        "diagnostic_only": bool(probe or args.moe_weight_only),
-        "ablation": probe
-        or ({"moe_weight_only": args.moe_weight_only} if args.moe_weight_only else {}),
         "samples": rows,
         **metrics.summarize(rows),
     }
@@ -234,17 +297,48 @@ def main(argv=None):
         help="maximum per-sample mean missing mass for ranking (default 0.10)",
     )
     parser.add_argument("--limit", type=int)
+    parser.add_argument("--skip-done", action="store_true", help="reuse only a matching score")
     probes = parser.add_mutually_exclusive_group()
+    probes.add_argument("--linear-act-probe", action="store_true", help="diagnostic Linear QDQ")
     probes.add_argument("--routed-expert-mxfp8", choices=("w", "wa"), help="probe latent linears")
-    probes.add_argument("--moe-ablate-proj", type=qdq.projections, help="BF16 gate,up,down or all")
+    probes.add_argument(
+        "--moe-ablate-proj",
+        "--moe-nvfp4-proj",
+        type=projections,
+        help="NVFP4 weight-only probe of BF16 gate,up,down or all",
+    )
+    probes.add_argument(
+        "--moe-mxfp4-proj",
+        type=projections,
+        help="MXFP4 weight-only probe of BF16 gate,up,down or all",
+    )
     probes.add_argument(
         "--moe-weight-only", choices=("mxfp8", "nvfp4", "all"), help="skip expert activation QDQ"
     )
     engine.add_engine_args(parser)
     args = parser.parse_args(argv)
-    diagnostic = args.routed_expert_mxfp8 or args.moe_ablate_proj or args.moe_weight_only
+    diagnostic = (
+        args.routed_expert_mxfp8
+        or args.moe_ablate_proj
+        or args.moe_mxfp4_proj
+        or args.moe_weight_only
+        or args.linear_act_probe
+    )
     if diagnostic and (args.mode != "score" or args.bf16 or not args.name):
         parser.error("runtime diagnostics require score --name NAME, never ref or --bf16")
+    if args.linear_act_probe:
+        if args.linear_backend not in ("auto", "emulation"):
+            parser.error("--linear-act-probe requires the emulation Linear backend")
+        args.linear_backend = "emulation"
+        args.mxfp8_linear_qdq = True
+    if args.mode == "ref" or args.bf16:
+        if (
+            args.skip_done
+            or args.linear_backend != "auto"
+            or args.moe_backend != "auto"
+            or args.mxfp8_linear_qdq
+        ):
+            parser.error("references and BF16 self-controls must run without candidate overrides")
     if args.run_dir:
         args.cache = args.cache or args.run_dir / "baseline" / "ref"
         args.out = args.out or args.run_dir / ("diagnostics" if diagnostic else "kl")

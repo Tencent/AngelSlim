@@ -26,6 +26,8 @@ class Adapter:
     fallback_cap = None
     fallback_format = None
     supports_images = False
+    calibration_keys = frozenset()
+    text_model_check = None
 
     def check_format(self, fmt):
         if self.allowed_formats is not None and fmt not in self.allowed_formats:
@@ -38,17 +40,21 @@ class Adapter:
     def default_template(self):
         raise ValueError(f"{self.model_type}: specify a compatible base.template")
 
+    @staticmethod
+    def calibration_args(cfg, args):
+        return args
+
     def prepare(self, cfg, index):
         """Protect the visual encoder and flat draft blocks outside the text stack."""
         quant = cfg["compression"]["quantization"]
         if cfg["compression"]["name"] != "PTQWeightOnly":
             return
         ignore = quant.setdefault("ignore_layers", [])
-        if self.vision:
-            ignore.append("re:" + VISION)
+        protected = ["re:" + VISION] if self.vision else []
         if self.depth:
             draft = {m[0] for key in index if (m := TRUNK.match(key)) and int(m[1]) >= self.depth}
-            ignore.extend("re:" + re.escape(prefix) for prefix in sorted(draft))
+            protected.extend("re:" + re.escape(prefix) for prefix in sorted(draft))
+        ignore.extend(pattern for pattern in protected if pattern not in ignore)
 
     def trunk_layer(self, name):
         match = TRUNK.match(name)

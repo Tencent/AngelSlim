@@ -6,13 +6,8 @@
 from __future__ import annotations
 
 import math
-from numbers import Real
 
-
-def number(value, label):
-    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value):
-        raise ValueError(f"{label}: expected a finite number, got {value!r}")
-    return float(value)
+from evaluation.data_utils import number
 
 
 def task_verdict(details):

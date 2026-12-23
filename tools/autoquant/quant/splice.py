@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.autoquant.judger.artifacts import read_json, write_json  # noqa: E402
+from evaluation.data_utils import model_id, read_json, write_json  # noqa: E402
 from tools.autoquant.quant.adapters import detect  # noqa: E402
 from tools.autoquant.quant.formats import PACKED_FIELDS  # noqa: E402
 from tools.autoquant.quant.genconfig import layers  # noqa: E402
@@ -119,11 +119,21 @@ def merged_config(base, config, donor, index, selected):
     return config
 
 
-def splice(base, donor, selection, out, copy=False, max_fallback_layers=None):
+def splice(base, donor, selection, out, copy=False, max_fallback_layers=None, *, run_dir=None):
     from angelslim.compressor.quant.ckpt_convert.export import _copy_aux
 
     if out.exists() or out.is_relative_to(base) or out.is_relative_to(donor):
         raise ValueError("choose a fresh output directory outside both checkpoints")
+    if run_dir is not None:
+        # Identical architectures and shard plans do not imply identical source weights.
+        sources = set()
+        for path in (base, donor):
+            manifest = read_json(run_dir / path.parent.name / "manifest.json")
+            if manifest["ckpt_id"] != model_id(path):
+                raise ValueError(f"checkpoint does not match the quantization manifest: {path}")
+            sources.add(manifest["inputs"]["model_id"])
+        if len(sources) != 1 or not all(sources):
+            raise ValueError("cannot splice checkpoints from different base models")
     config, a, formats = inspect_checkpoint(base)
     other, b, donor_formats = inspect_checkpoint(donor)
     for key in ("model_type", "num_hidden_layers", "hidden_size", "vocab_size", "text_config"):
@@ -177,6 +187,7 @@ def main():
     parser.add_argument("--from", required=True, dest="donor", type=Path)
     parser.add_argument("--layers", required=True)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--run-dir", type=Path, help="verify both checkpoints against this run")
     parser.add_argument("--max-fallback-layers", type=int, help="total expert layer budget")
     storage = parser.add_mutually_exclusive_group()
     storage.add_argument("--copy", action="store_true", help="copy across filesystems")
@@ -190,6 +201,7 @@ def main():
             args.out.resolve(),
             args.copy,
             args.max_fallback_layers,
+            run_dir=args.run_dir,
         )
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))

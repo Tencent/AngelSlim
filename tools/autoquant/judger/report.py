@@ -14,12 +14,8 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from evaluation.data_utils import atomic_output, read_json, write_json  # noqa: E402
 from tools.autoquant.judger import execution, metrics  # noqa: E402
-from tools.autoquant.judger.artifacts import (  # noqa: E402
-    atomic_output,
-    read_json,
-    write_json,
-)
 from tools.autoquant.judger.metrics import PRIMARY  # noqa: E402
 
 DIAGNOSTICS = (
@@ -67,7 +63,13 @@ def paired(diffs):
     """Return the signed candidate-minus-anchor mean and paired t statistic."""
     mean = statistics.fmean(diffs)
     std = statistics.stdev(diffs) if len(diffs) > 1 else 0
-    return {"delta": mean, "t": mean * math.sqrt(len(diffs)) / std if std else None}
+    return {
+        "delta": mean,
+        "t": mean * math.sqrt(len(diffs)) / std if std else None,
+        "n": len(diffs),
+        "improved": sum(d < 0 for d in diffs),
+        "worsened": sum(d > 0 for d in diffs),
+    }
 
 
 def compare(results, baseline=None, *, ablation=False):
@@ -82,7 +84,7 @@ def compare(results, baseline=None, *, ablation=False):
             raise ValueError("an ablation requires an explicit anchor with a model_id")
         if any(r.get("model_id") != baseline["model_id"] for r in protocols):
             raise ValueError("runtime ablation requires the same on-disk checkpoint")
-    elif any(r.get("diagnostic_only") or r.get("ablation") for r in protocols):
+    elif any(execution.is_diagnostic(r) for r in protocols):
         raise ValueError("runtime diagnostics require --ablation; do not rank as checkpoints")
     for key in ("reference_id", "protocol", "kernels"):
         if ablation and key == "kernels":
@@ -90,7 +92,7 @@ def compare(results, baseline=None, *, ablation=False):
         group = [r for r in protocols if key != "kernels" or not r.get("bf16_control")]
         if group and any(r.get(key) != group[0].get(key) for r in group):
             raise ValueError(f"incomparable KL runs: different {key}")
-    execution.check_candidates(protocols, ablation=ablation)
+    axis = execution.check_candidates(protocols, ablation=ablation)
     risks = {name: metrics.quality(item) for name, item in results.items()}
     anchor_risk = metrics.quality(baseline) if baseline is not None else None
     data = {name: indexed(result) for name, result in results.items()}
@@ -131,6 +133,7 @@ def compare(results, baseline=None, *, ablation=False):
         return rows
 
     return {
+        **({"ablation_axis": axis} if ablation else {}),
         "overall": table(list(keys)),
         "by_source": {
             source: table([key for key in keys if key[0] == source])
@@ -156,9 +159,13 @@ def annotate_layers(tables, config_dir, group):
         if model not in indices:
             indices[model] = genconfig.model_keys(model)
         index = indices[model]
+        # A hand-edited template may not contain the derived hook filter or
+        # the checkpoint's draft exclusions. Match preflight without reading calibration data.
+        adapter = genconfig.profile(model, index)
+        adapter.prepare(cfg, index)
+        genconfig.configure_collection(cfg, adapter, template=True)
         hits = genconfig.verify(cfg, index)[0]
         if group in hits:
-            adapter = genconfig.profile(model, index)
             layers[name] = sorted(
                 {i for key in hits[group] if (i := adapter.trunk_layer(key)) is not None}
             )
@@ -178,7 +185,10 @@ def render(tables, baseline=None, per_source=True, sort="fkl"):
         "Use within-source pairs; aggregate values depend on the validation mix.",
     ]
     if any(r.get("diagnostic_only") for r in tables["overall"]):
-        lines.append("\n**Runtime ablation: paired diagnostics only, no promotions or frontier.**")
+        lines.append(
+            f"\n**Runtime ablation ({tables['ablation_axis']}): paired diagnostics only, "
+            "no promotions or frontier.**"
+        )
         for row in tables["overall"]:
             lines.append(f"- `{row['variant']}`: {row['kernels']} {row['ablation']}")
     if baseline is not None:

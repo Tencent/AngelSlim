@@ -28,7 +28,7 @@ from ....utils.vllm_calibration_dp import (
     run_vllm_calibration_with_dp,
     validate_vllm_calibration_dp_args,
 )
-from . import hy4_text, image_embeds, worker_bootstrap
+from . import image_embeds, worker_bootstrap
 from .hooks import (
     get_activation_stats,
     get_moe_channel_stats,
@@ -62,7 +62,9 @@ from .llm import (
     add_model_args,
     apply_on_draft_model,
     attention_backend,
+    check_loaded_model,
     collector_hf_inputs,
+    collector_options,
     load_rollout_prompts,
     parse_with_yaml,
     patch_hpc_version,
@@ -173,9 +175,9 @@ def _model_config(model_path):
         return json.load(f)
 
 
-def vlm_prompts(args, options=None):
+def vlm_prompts(args, options):
     """VLM rollout rows -> ``(prompts, max_images)``; built before the engine needs it."""
-    cfg, tokenizer = collector_hf_inputs(args, options or {})
+    cfg, tokenizer = collector_hf_inputs(args, options)
     prompts, n_mm, max_images = load_rollout_prompts(args, tokenizer, cfg.image_token_id)
     print(f"[calibrate] {len(prompts)} prompts, {n_mm} multimodal")
     return prompts, (max(1, max_images) if n_mm else 0)
@@ -197,8 +199,8 @@ def text_prompts(args, tokenizer):
     return [tokenizer.decode(d["input_ids"][0]) for d in data]
 
 
-def build_llm(args, vlm, max_images, options=None):
-    use_vision = vlm and not (options or {}).get("language_model_only", False)
+def build_llm(args, vlm, max_images, options):
+    use_vision = vlm and not options.get("language_model_only", False)
     kwargs = dict(
         model=args.model_path, load_format="dummy" if args.skip_weight_loading else "auto",
         enforce_eager=True, enable_chunked_prefill=True, tensor_parallel_size=args.tp_size,
@@ -228,10 +230,7 @@ def build_llm(args, vlm, max_images, options=None):
             mm_encoder_attn_backend="TORCH_SDPA",
             **image_embeds.engine_kwargs(),
         )
-    if args.hf_overrides:
-        kwargs["hf_overrides"] = args.hf_overrides
-    if options:
-        kwargs.update(options)
+    kwargs.update(options)
     return LLM(**kwargs)
 
 
@@ -385,13 +384,12 @@ def run_one_calibration(args, llm=None, return_llm=False):
     if args.image_embeds_dir:
         os.environ["VLLM_IMAGE_EMBEDS_DIR"] = args.image_embeds_dir
     vlm = "image_token_id" in _model_config(args.model_path)
-    options = hy4_text.collector_options(args)
+    options = collector_options(args)
     prompts, max_images = vlm_prompts(args, options) if vlm else (None, 0)
     if llm is None:
         llm = build_llm(args, vlm, max_images, options)
     llm.llm_engine.collective_rpc(worker_bootstrap())
-    if options:
-        print("[calibrate] HY4 text:", llm.apply_model(hy4_text.verify_text_model))
+    check_loaded_model(llm, args)
     if prompts is None:
         prompts = text_prompts(args, llm.get_tokenizer())
 

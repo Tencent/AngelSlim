@@ -1,32 +1,19 @@
 # Copyright 2026 Tencent Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Public vLLM options used by both the KL and the benchmark runners."""
+"""AutoQuant engine overrides and evidence shared by KL and downstream comparisons."""
 
 from __future__ import annotations
 
-import sys
 from importlib.metadata import version
-from pathlib import Path
 
-if __package__:
-    from . import emulation, execution
-else:
-    import emulation
-    import execution
+from evaluation import vllm_options as model_options
+
+from . import emulation, execution
 
 
 def add_engine_args(parser):
-    parser.add_argument("--tp", type=int, default=1)
-    parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--max-model-len", type=int)
-    parser.add_argument("--max-num-seqs", type=int, default=1)
-    parser.add_argument("--max-num-batched-tokens", type=int)
-    parser.add_argument("--block-size", type=int)
-    parser.add_argument("--attention-backend", help="explicit vLLM attention backend, if needed")
-    parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
-    parser.add_argument("--trust-remote-code", action="store_true")
-    parser.add_argument("--no-async-scheduling", action="store_true")
+    model_options.add_engine_args(parser)
     parser.add_argument(
         "--hy4-text-only", action="store_true", help="upstream HY V4 VL text path without vision"
     )
@@ -37,12 +24,6 @@ def add_engine_args(parser):
         help="HY4 expert CPU budget in GiB per GPU for the BF16 reference only",
     )
     parser.add_argument(
-        "--moe-backend",
-        default="auto",
-        help="vLLM MoE kernel or compatible expert emulation / emulation_pertoken",
-    )
-    parser.add_argument("--linear-backend", default="auto", help="vLLM linear kernel")
-    parser.add_argument(
         "--mxfp8-linear-qdq",
         action="store_true",
         help="also round MXFP8 linear activations (requires --linear-backend emulation)",
@@ -50,49 +31,24 @@ def add_engine_args(parser):
 
 
 def engine_options(args):
-    if not 0 < args.gpu_memory_utilization <= 1:
-        raise ValueError("--gpu-memory-utilization must be in (0, 1]")
-    kwargs = {
-        "tensor_parallel_size": args.tp,
-        "max_model_len": args.max_model_len,
-        "max_num_seqs": args.max_num_seqs,
-        "max_num_batched_tokens": args.max_num_batched_tokens,
-        "block_size": args.block_size,
-    }
-    if any(value is not None and value <= 0 for value in kwargs.values()):
-        raise ValueError("context, batching, block size and TP must be positive")
-    if args.attention_backend:
-        kwargs["attention_backend"] = args.attention_backend
-    root = str(Path(__file__).resolve().parents[3])
-    if root not in sys.path:
-        sys.path.insert(0, root)
-    if getattr(args, "no_async_scheduling", False):
-        kwargs["async_scheduling"] = False
+    kwargs = model_options.engine_options(args)
+    kwargs["worker_extension_cls"] = "tools.autoquant.judger.emulation.LinearQDQWorker"
     if getattr(args, "hy4_text_only", False):
-        from angelslim.compressor.quant.vllm_calib.hy4_text import text_options
+        from tools.autoquant.quant.adapters.hy4 import text_options
 
         if args.trust_remote_code:
             raise ValueError("HY4 text mode requires the built-in vLLM implementation")
         kwargs.update(text_options(args.model))
     elif getattr(args, "bf16_expert_offload_gb", 0):
         raise ValueError("--bf16-expert-offload-gb requires --hy4-text-only")
-    return dict(
-        **{key: value for key, value in kwargs.items() if value is not None},
-        dtype="bfloat16",
-        enforce_eager=True,
-        enable_prefix_caching=False,
-        gpu_memory_utilization=args.gpu_memory_utilization,
-        trust_remote_code=args.trust_remote_code,
-        seed=args.seed,
-        worker_extension_cls="tools.autoquant.judger.emulation.LinearQDQWorker",
-    )
+    return kwargs
 
 
 def reference_options(args):
     """Record the same policy in both protocols but never offload packed candidate weights."""
     if not getattr(args, "hy4_text_only", False):
         return {}
-    from angelslim.compressor.quant.vllm_calib.hy4_text import expert_offload
+    from tools.autoquant.quant.adapters.hy4 import expert_offload
 
     return {
         "kernel_config": {"moe_backend": "triton"},
@@ -117,32 +73,26 @@ def kernel_options(args):
     weight_only = getattr(args, "moe_weight_only", None)
     if weight_only and args.moe_backend not in ("emulation", "emulation_pertoken"):
         raise ValueError("--moe-weight-only requires an explicit emulation backend")
-    if args.moe_backend == args.linear_backend == "auto":
-        return {}
-    from vllm.config import KernelConfig
-
     moe = args.moe_backend
     kwargs = {}
     if moe in ("emulation", "emulation_pertoken"):
-        worker = emulation.expert_worker(args.model, moe, weight_only)
-        if worker:
+        scales = emulation.expert_scales(emulation.expert_formats(args.model), moe, weight_only)
+        if scales:
             # A global override would break unquantized experts in mixed MoEs.
-            kwargs["worker_cls"] = worker
+            kwargs["worker_cls"] = "tools.autoquant.judger.emulation.experts.EmulationWorker"
+            kwargs["additional_config"] = {"autoquant_experts": scales}
             moe = "auto"
-    options = {"moe_backend": moe, "linear_backend": args.linear_backend}
-    KernelConfig(**options)  # Validate explicitly, including in TP worker configurations.
-    kwargs["kernel_config"] = options
+    kwargs.update(model_options.kernel_options(moe, args.linear_backend))
     return kwargs
 
 
-def runtime():
-    return {
-        "vllm": version("vllm"),
-        "torch": version("torch"),
-        "transformers": version("transformers"),
-        "compressed_tensors": version("compressed-tensors"),
-        **execution.determinism(),
-    }
+def generation_kernels(args):
+    """Generation-only packs have no explicit baseline/variant switch."""
+    if args.hy4_text_only and not emulation.is_quantized(args.model):
+        if args.mxfp8_linear_qdq or args.moe_backend != "auto" or args.linear_backend != "auto":
+            raise ValueError("do not request candidate kernels for text-only BF16 generation")
+        return reference_options(args)
+    return kernel_options(args)
 
 
 def check_architecture(config):
@@ -165,23 +115,22 @@ def observe(llm, model, options, *, linear_qdq, ablation=None):
         hy4 = llm.collective_rpc("autoquant_hy4_text_profile")
         if len(hy4) != options["tensor_parallel_size"]:
             raise ValueError("missing HY4 text worker evidence")
-    counts = emulation.install(llm, model) if linear_qdq else None
+    if linear_qdq:
+        emulation.install_linear_qdq(llm, model)
+    scales = options.get("additional_config", {}).get("autoquant_experts")
     if ablation:
         llm.collective_rpc("autoquant_install_ablation", args=(ablation,))
 
     def finish():
-        if counts is not None:
-            emulation.verify(llm, counts)
         actual = execution.capture(
             llm, options["tensor_parallel_size"], quantized=emulation.is_quantized(model)
         )
-        if hy4 is not None:
-            for rank, evidence in zip(actual["workers"], hy4, strict=True):
-                rank["hy4_text"] = evidence
-        if "worker_cls" in options:
-            emulation.verify_expert_worker(actual, options["worker_cls"], model)
-        if ablation:
-            for worker in actual["workers"]:
+        for rank, worker in enumerate(actual["workers"]):
+            if hy4 is not None:
+                worker["hy4_text"] = hy4[rank]
+            if scales:
+                execution.check_expert_scales(worker, scales)
+            if ablation:
                 probe = worker.get("ablation", {})
                 if probe.get("modes") != ablation or not probe.get("modules"):
                     raise ValueError("missing runtime QDQ evidence on a TP rank")

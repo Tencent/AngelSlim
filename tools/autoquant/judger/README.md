@@ -105,8 +105,16 @@ Alternatively, after the control, run a local queue:
 RUN_DIR="$RUN_DIR" bash "$J/score.sh" anchor linear_rtn -- --k 128 --max-model-len 4096 --tp 1
 ```
 
-Set `VARIANT_ROOT` or `VAL` to override the checkpoint root or validation file. Each run
-produces `kl/kl_<variant>.json`. `--baseline` here means a **quantized ablation anchor**,
+Set `VARIANT_ROOT` or `VAL` to override the checkpoint root or validation file.
+`OUT` selects a separate score directory; `KL_BACKEND` selects the MoE backend.
+The queue defaults to `SKIP_DONE=1` (`kl_score.py score --skip-done`). It still
+checks the current reference and BF16 control. An existing result must match
+the scoring revision, checkpoint, reference, kernels, probe, sample IDs, positions,
+worker evidence and recomputed summaries. A mismatch stops the queue. Use a fresh
+directory for a new protocol, or `SKIP_DONE=0` for a deliberate repeat in a **new**
+directory. Never skip `ref` or the independent BF16 self-control on this basis.
+
+Each ordinary run produces `kl/kl_<variant>.json`. `--baseline` here means a **quantized ablation anchor**,
 not the BF16 task scores. The report pairs both metrics by `(source, id)` and rejects
 different reference IDs, settings, kernels or sample sets. `frontier` marks the non-dominated
 points using the two means; inspect the paired deltas and uncertainty before choosing.
@@ -117,7 +125,7 @@ no frontier, paired deltas, layer selection or promotion. The cutoff is a conser
 guard, not an accuracy guarantee. Increase `--k` and rebuild the reference and all scores
 instead of relaxing the threshold after inspecting results.
 For `<anchor>_skip_l<N>` variants use [gen_sensitivity.py](gen_sensitivity.py).
-It writes paired differences by layer and source. See the [metric definitions](../../../skills/quant-search/references/metrics.md).
+It writes paired differences by layer and source. See the [metric definitions](#reading-the-scores).
 
 ```bash
 python3 tools/autoquant/judger/gen_sensitivity.py --kl-dir "$RUN_DIR/kl" \
@@ -127,6 +135,32 @@ python3 tools/autoquant/judger/gen_sensitivity.py --kl-dir "$RUN_DIR/kl" \
 `report.py --layers-of "$RUN_DIR/configs" --group "$group"` additionally resolves
 the selected trunk layers using the generated YAML, local weight index and the real
 export router. Keep the original model and generated YAMLs available for this option.
+In JSON, each `paired_*` entry includes `n`, `improved` and `worsened` in addition to
+the signed delta and t statistic. Ties count toward `n` only.
+
+### Sensitivity reports
+
+```bash
+python3 "$J/gen_sensitivity.py" --kl-dir "$RUN_DIR/kl" \
+  --base-kl "$RUN_DIR/kl/kl_anchor.json" --layers-of "$RUN_DIR/configs" \
+  --group "$group" --out "$RUN_DIR/sensitivity"
+```
+
+- `sens_per_layer.json` accepts `anchor_skip_l<N>` and legacy `spl2_l<N>` names.
+  `sens_variants.json` retains the other controls. Each table belongs to one source.
+- `sens_block4.json` is the compatible block-report filename, not a fixed block size.
+  With YAMLs it reports the symmetric difference between the anchor's routed layer
+  set and each candidate's in the chosen group, including scattered selections.
+  Without YAMLs, `skip<first>_<last>` and `block<first>_<last>` are labels only.
+  No layer count, topic, checkpoint name or empirical score is hard-coded.
+- Use `--ablation` instead of `--layers-of` for an isolated runtime contrast:
+  `sens_linear_ablation.json` or `sens_moe_ablation.json` is diagnostic only.
+  All arms must share the same weights and vary exactly one rounding axis.
+- To display a previously recorded Linear Markdown table, use
+  `gen_sensitivity.py --sensitivity-md FILE --out DIR` in a separate directory.
+  Each `###` section has one pipe table with two label columns followed by numbers,
+  `delta (t)` cells or `n/a`. The imported file is marked diagnostic, not paired
+  evidence. Never substitute it for the measured JSONs.
 
 ## Reading the scores
 
@@ -151,7 +185,7 @@ retain the two ranking metrics and expose separate diagnostic columns:
   NLL means, never arithmetic means of per-example perplexities. Overflow is `null`.
   Older files missing these fields cannot supply them without rescoring.
 
-Use [runtime QDQ controls](QDQ.md) for the expert weight-only control, the two
+Use [runtime QDQ controls](emulation/README.md) for the expert weight-only control, the two
 MXFP8 expert GEMM inputs, latent-linear `w` / `wa`, and individual expert projections.
 The queue accepts `@act`, `@re_w` and `@re_wa`. `--ablation` is a separate, same-weight
 diagnostic comparison, not a way to combine different inference protocols for selection.
@@ -168,33 +202,16 @@ diagnostic comparison, not a way to combine different inference protocols for se
   can read the same weights. The tracker rejects incomplete evidence and mismatches between
   KL and benchmark even if both requested `auto`. `report.py` checks shared quantized
   formats across runs but allows an intentional change in layer coverage.
-- WNA16 is not synonymous with INT4. The worker reads the loaded bit width, including
-  `quant_type.size_bits` on older upstream releases, and checks the packing factor.
+- WNA16 alone does not specify the weight precision. The worker reads the loaded
+  bit width, including `quant_type.size_bits` on older upstream releases, and
+  checks the packing factor.
   `DequantizeBatchInvariantMatmul` denotes an unpack followed by a high-precision
   matmul. It is not native Marlin or Machete throughput.
-- For the [Qwen MoE recipe](../../../skills/quant-search/references/models/qwen.md),
-  `--moe-backend emulation` uses the checkpoint's static outer scales. `--moe-backend emulation_pertoken`
-  instead recomputes the outer scale per token before gate/up and per token-expert pair
-  before down. Both use E4M3 block scales (16 elements) and E2M1 values. These are
-  **separate protocols**. Use identical candidate flags for KL and benchmark. Neither
-  emulation establishes native performance or equivalence to the deployment kernel.
-- These two modes use a local CUDA worker for compatible expert groups. Other groups, including
-  unquantized experts, retain normal vLLM selection. For gated SiLU with a positive clamp,
-  the worker applies `silu(min(gate, limit)) * clamp(up, -limit, limit)` and records the
-  executed limits. No global kernel patch is installed. Expert parallelism and other
-  clamped activations are unsupported. The adapter requires compatible vLLM
-  `RoutedExperts`, compressed-tensors and Triton emulation APIs; these are
-  version-dependent. Upstream 0.24.0 unpacks the expert matrices before its BF16
-  Triton GEMMs; builds with the fused emulation helper handle packed weights inside
-  the kernel. A failed load is not permission to silently switch to `auto`.
-- MXFP8 linear emulation may only dequantize weights (W8A16). For W8A8 activation rounding
-  also set `--linear-backend emulation --mxfp8-linear-qdq`. The worker verifies that every
-  instrumented layer ran on every TP rank. This option does not change MoE scales.
-- MXFP8 routed expert groups under either explicit emulation backend round gate/up
-  inputs and post-activation down inputs using 32-wide block scales. The optional
-  `--moe-weight-only mxfp8` scoring control disables both operations. The `auto`
-  backend is unchanged; check the loaded expert implementation rather than assuming
-  the format name implies an activation precision.
+- Use identical candidate flags for KL and benchmark. See
+  [packed checkpoints](emulation/README.md#packed-checkpoints)
+  for the difference between `--moe-backend emulation` and `emulation_pertoken`,
+  when to add `--mxfp8-linear-qdq`, and how to verify the activation scales and
+  clamps on each rank. Emulated throughput is not native performance.
 - `--trust-remote-code` is off by default. Only enable it for reviewed local code.
   A missing architecture, rejected kernel or failed control is a failed experiment.
 - HF offline mode does not prevent FlashInfer from looking up CUDA binaries.
@@ -224,12 +241,18 @@ don't mix its scores or timing with the Triton group.
 
 ## Reproduce the smoke tests
 
-The CPU tests use synthetic distributions, local files and a stubbed evaluator. The opt-in
-GPU suite constructs a random tiny Qwen2 MoE, keeps one BF16 expert layer, packs the
-other with and without MXFP8 linears, and runs the real vLLM and lm-eval CLIs
-offline. It also compares the row-wise GPU QDQ to independent one-row vLLM calls with
-zero tolerance. It tests integration, **not** HY4 quality or compatibility. Use a compatible
-vLLM build and a single assigned GPU; no public weights or datasets are fetched.
+The CPU tests use synthetic distributions, local files and a stubbed evaluator.
+`test_gpu.py` has two independent opt-ins. Use a compatible vLLM build and a single
+assigned GPU; no public weights or datasets are fetched.
+
+- `AUTOQUANT_GPU_TEST=1` constructs a random tiny Qwen2 MoE, keeps one BF16 expert
+  layer, packs the other with and without MXFP8 linears, and runs the real vLLM
+  and lm-eval CLIs offline. It checks native and [instrumented generation](../benchmarks/README.md#generation-only)
+  and compares GPU QDQ with independent references at zero tolerance.
+- `AUTOQUANT_MODEL_GPU_TEST=1` runs the producer CLIs, including calibration and
+  export on tiny Qwen and GLM models. Set both flags to run both suites. The
+  sparse MLA test clears `VLLM_BATCH_INVARIANT` only for that fixture; production
+  CLIs never change it for you. These tests are not evidence of HY4 model quality.
 
 ```bash
 python3 -m unittest discover -s tests/autoquant -b -v

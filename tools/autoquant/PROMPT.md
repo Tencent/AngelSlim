@@ -1,6 +1,7 @@
 # AutoQuant 量化搜索 Prompt
 
-通用任务复制「通用模板」并填写参数；HY4 Flash 可直接复制文末的「HY4 示例」并替换路径和预算。两段选一段即可。
+所有任务都使用 [quant-search](../../skills/quant-search/SKILL.md)。
+复制「通用模板」填写参数，或用文末的 HY4 Flash 示例替换路径和预算，两段选一段即可。
 
 ## 通用模板
 
@@ -12,7 +13,7 @@
 - AngelSlim 根目录：`{angelslim_repo}`
 - 本地实验根目录：`{work_dir}`（可选，默认 `<angelslim_repo>/runs`；共享源码目录建议另选本机盘）
 - 本地 BF16 HF 模型（含 tokenizer）：`{model_path}`
-- 量化模板：`{template}`（默认 `auto`；也可填仓库内或本地 YAML 路径）
+- 量化模板：`{template}`（优先指定 `configs/` 下的完整 PTQ YAML；未指定时根据架构和权重索引选择）
 - 目标精度和必须保留的模块：`{precision_constraints}`（可选；未指定则遵循所选模板）
 - 专家回退格式和层数/比例上限：`{fallback_policy}`（仅适用于支持回退的 MoE 模板；
   未指定时按模型规则，不将一个模型的预算套用到其他模型）
@@ -32,18 +33,20 @@
 **搜索要求**：
 
 1. 根据模型配置和权重索引选适配器，说明模型类型、实际分组和模板来源。
-   - **Linear**：先看逐层敏感性，能多量化就多量化。确实敏感的层可以跳过，但要给出
-     相对全覆盖方案的配对指标和实测性能代价。
+   - **Linear**：按 `layer_id` 固定投影逐层排除，按 `layer_type` 固定层号逐类排除，
+     分开报告相对全覆盖锚点的配对差。优先保留覆盖，确需跳过则复测组合并报告性能代价。
    - **路由专家**：精度达标就保持目标位宽，不做回退。未达标时先调整算法、校准数据或
      尝试支持的 scale 搜索。模板支持且确需回退时按整层执行。比例按实际可量化的主干
      专家层数向下取整，同时满足模型和用户的限制。
      Dense 模型跳过此项。
-2. 仅在所选流水线支持的搜索空间内试验。自行验证算法和参数，一次改变一组变量。
+2. 复制选定模板到 `RUN_DIR/configs/<variant>.yaml`，填写本地模型、数据、资源与保存路径；
+   在副本中添加或调整算法，不改仓库模板。需要批量展开或逐层扫描时才写 `RUN_DIR/spec.yaml`。
+   仅在所选流水线支持的搜索空间内试验。自行验证算法和参数，一次改变一组变量。
    任何不支持的配置要提前报告，不得悄悄换精度或算法。
 3. 按预检的 `inputs.collector`、`collect_hessian` 和 `collect_moe_stats` 采集。Dense GPTQ
    不要专家统计；需要静态输入比例的专家即使用 RTN 也要采峰值。无数据配方跳过校准。按来源、长度和图文覆盖
-   决定是否补样。`prepare.py --ctx` 与 `base.dataset.max_seq_length` 一致，`--mode`、
-   `--truncate` 只用于预处理；H 上限放在 `base.calibrate.args`。记录实际配额和采集参数。
+   决定是否补样。`prepare.py --ctx` 与 `dataset.max_seq_length` 一致，`--mode`、
+   `--truncate` 只用于预处理；H 上限放在 `compression.calibrate.args`。记录实际配额和采集参数。
 4. 搜索模式先取得本次 BF16 下游基线并确认预算，建立 KL 参考并执行自比。检查导出与 `ckpt_id`，
    按来源配对比较前向 KL 和参考熵加权的 top-1 翻转率，核对实际后端、激活精度和尾部风险。
    入围者须跑完全部约定的验证任务。掉点时先记录原因假设，再在预算内改配方或校准条件；
@@ -70,10 +73,10 @@
 
 以下示例对应 [HY4 Flash 模板](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml)。
 如果输入是非 Flash 的 `HYV4VLForConditionalGeneration`，请改用
-[纯文本 spec](quant/search.hy4-text.yaml) 和 [对应的运行参数](README.md#hy-v4-vl-text-only)。
+[纯文本模板](../../configs/Hy4/ptq/mixed/Hy4_autoquant_fp8.yaml) 和 [对应的运行参数](README.md#hy-v4-vl-text-only)。
 
 ```text
-请从 AngelSlim 仓库根目录执行，按 skills/hy4-quant-search/SKILL.md 的流程，
+请从 AngelSlim 仓库根目录执行，按 skills/quant-search/SKILL.md 的流程及第 2 节的 HY4 Flash 约束，
 参照 configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml 的精度组合，
 为实验组 hy4-flash-fp8 搜索量化策略。
 
@@ -92,7 +95,8 @@ KL 验证：/data/eval/kl.jsonl。下游验证：/data/eval/dev.yaml。独立复
 即相对本次 BF16 每项最多掉 2 个百分点；若文件与要求冲突，先确认再跑。
 资源：本机 GPU 0–7，TP=8；search 模式，最多 12 个候选，消融和组合复验都计入预算。
 
-从 tools/autoquant/quant/search.example.yaml 派生 spec.yaml，先对照 anchor 和 linear_rtn。
+把上述 Flash 模板复制为 RUN_DIR/configs/anchor.yaml 和 linear_rtn.yaml，分别填写同名保存目录。
+前者保留模板算法，后者只把 compression.quantization.config_groups.linear_mxfp8.algorithm 改为 rtn。
 此任务要求图文校准，至少保留一组需要 Hessian 的投影；无数据方案不符合本次约束。
 核对目标命中、校准需求和资源后，测本次 BF16 基线，KL 自比逐条为零后才比较候选。
 在支持的范围内自行选择 RTN、GPTQ 和专家块 scale 搜索，一次只改一个变量。

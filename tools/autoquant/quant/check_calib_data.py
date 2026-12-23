@@ -128,13 +128,14 @@ def check_config(config, require_images=False, requirements=None):
         raise ValueError(f"{backend} calibration requires a local dataset.data_path")
     comp = config["compression"]
     args = (comp.get("calibrate") or {}).get("args") or {}
-    if args.get("hy4_text_only") and require_images:
-        raise ValueError("--require-images conflicts with HY4 text-only calibration")
+    text_only = args.get("language_model_only", args.get("hy4_text_only", False))
+    if text_only and require_images:
+        raise ValueError("--require-images conflicts with text-only calibration")
     return check(
         Path(dataset["data_path"]),
         Path(config["model"]["model_path"]),
         dataset["max_seq_length"],
-        0 if args.get("hy4_text_only") else args.get("max_images_per_prompt", 4),
+        0 if text_only else args.get("max_images_per_prompt", 4),
         args.get("vision_budget", 8448),
         dataset.get("num_samples", 0),
         require_images,

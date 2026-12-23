@@ -25,7 +25,6 @@ import os
 import re
 import sys
 
-from . import hy4_text
 from .hessian import (
     dump_hessian_stats,
     setup_hessian_hooks,
@@ -34,7 +33,9 @@ from .hessian import (
 from .llm import (
     add_model_args,
     attention_backend,
+    check_loaded_model,
     collector_hf_inputs,
+    collector_options,
     load_rollout_prompts,
     parse_with_yaml,
     patch_hpc_version,
@@ -142,7 +143,7 @@ def build_inputs(args, tokenizer, hf_config):
 
     prompts, n_mm, max_images = load_rollout_prompts(args, tokenizer, pad_id)
     print(f"[hessian] {len(prompts)} prompts, {n_mm} multimodal")
-    return prompts, 0 if getattr(args, "hy4_text_only", False) else max(1, max_images)
+    return prompts, 0 if args.language_model_only else max(1, max_images)
 
 
 def trunk_depth(hf_config):
@@ -199,7 +200,7 @@ def main(argv=None, overrides=None):
 
     from . import image_embeds, worker_bootstrap
 
-    options = hy4_text.collector_options(args)
+    options = collector_options(args)
     hf_config, tokenizer = collector_hf_inputs(args, options)
     prompts, max_images = build_inputs(args, tokenizer, hf_config)
     if not prompts:
@@ -230,15 +231,12 @@ def main(argv=None, overrides=None):
             mm_encoder_attn_backend="TORCH_SDPA",
             **image_embeds.engine_kwargs(),
         )
-    if args.hf_overrides:
-        kwargs["hf_overrides"] = args.hf_overrides
     kwargs.update(options)
     llm = LLM(**kwargs)
 
     rpc = llm.llm_engine.collective_rpc
     rpc(worker_bootstrap())
-    if options:
-        print("[hessian] HY4 text:", llm.apply_model(hy4_text.verify_text_model))
+    check_loaded_model(llm, args)
     print("[hessian] " + str(llm.apply_model(setup_hessian_hooks)[0]))
     if args.enable_mtp:
         print("[hessian] draft: " + str(rpc(setup_hessian_hooks_on_draft)[0]))

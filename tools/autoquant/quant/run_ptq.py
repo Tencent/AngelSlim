@@ -20,14 +20,9 @@ ROOT = Path(__file__).resolve().parents[3]
 if not __package__:
     sys.path.insert(0, str(ROOT))
 
+from evaluation.data_utils import digest, model_id, read_json, write_json  # noqa: E402
+from evaluation.vllm_options import determinism  # noqa: E402
 from tools.autoquant import expctl  # noqa: E402
-from tools.autoquant.judger.artifacts import (  # noqa: E402
-    digest,
-    model_id,
-    read_json,
-    write_json,
-)
-from tools.autoquant.judger.execution import determinism  # noqa: E402
 from tools.autoquant.quant import genconfig, recipe  # noqa: E402
 from tools.autoquant.quant.adapters.base import EXPERT  # noqa: E402
 from tools.autoquant.quant.check_calib_data import check_config  # noqa: E402
@@ -54,15 +49,19 @@ def preflight(path, require_images):
 
     text = path.read_text(encoding="utf-8")
     cfg = yaml.safe_load(text)
-    config = SlimConfigParser().parse(str(path))
+    model = Path(cfg["model"]["model_path"]).resolve()
+    index = genconfig.model_keys(model)
+    adapter = recipe.profile(model, index)
+    # A copied PTQ YAML needs the same topology protections and hook selection
+    # as a generated candidate. Never rewrite the user's template or run copy.
+    adapter.prepare(cfg, index)
+    genconfig.configure_collection(cfg, adapter)
+    config = SlimConfigParser()._get_configs(cfg, config_dir=str(path.parent))
     save = Path(config.global_config.save_path).resolve()
-    model = Path(config.model_config.model_path).resolve()
     if save.name != path.stem or save.is_relative_to(model) or model.is_relative_to(save):
         raise ValueError("save_path must be <save_root>/<variant>, separate from the input model")
     comp = config.compression_config
     calib = comp.calibrate
-    index = genconfig.model_keys(model)
-    adapter = recipe.profile(model, index)
     for shard in set(index.values()):
         if Path(shard).name != shard or not (model / shard).is_file():
             raise ValueError(f"missing or invalid input shard: {shard}")
@@ -70,15 +69,12 @@ def preflight(path, require_images):
     requirements = recipe.calibration(comp)
     backend, collect_h, collect_moe = requirements
     if backend == "vllm":
-        if adapter.vision and not adapter.supports_images:
-            raise ValueError(f"{adapter.model_type}: use a data-free VLM template")
-        if not calib or calib.backend != "vllm" or calib.distributed_executor_backend != "mp":
+        if calib.backend != "vllm" or calib.distributed_executor_backend != "mp":
             raise ValueError("local search requires vllm calibration with the mp executor")
         if calib.stats_dir or calib.hessian_dir or calib.skip_weight_loading:
             raise ValueError("do not override cache directories or use dummy weights")
         if os.environ.get("VLLM_MOE_ONLINE_SMOOTH_PATH"):
             raise ValueError("unset VLLM_MOE_ONLINE_SMOOTH_PATH for the BF16 reference")
-        recipe.allowed(calib.args, recipe.CALIB_ARGS | {"modules", "enable_mtp"}, "calibrate.args")
     data = check_config(cfg, require_images, requirements)
     # A change to the Linear selection or scale grid can reuse H if the
     # template still uses the same collection hooks and inputs.
@@ -95,6 +91,8 @@ def preflight(path, require_images):
     }
     if backend == "vllm":
         inputs["determinism"] = determinism()
+        if calib.args.get("language_model_only") and adapter.text_model_check:
+            inputs["model_check"] = adapter.text_model_check
     key = digest(inputs)
     formats = {g: item["format"] for g, item in comp.quantization.config_groups.items()}
     expert_formats = {
@@ -145,21 +143,34 @@ def bind_cache(config, folder):
     calib.stats_dir = str(folder / "stats")
     if needs_hessian(comp.quantization):
         calib.hessian_dir = str(folder / "hessian")
-    calib.args["image_embeds_dir"] = str(folder / "image_embeds")
+    calib.args = {**calib.args, "image_embeds_dir": str(folder / "image_embeds")}
 
 
-def collect(config, path, folder):
+def collect(config, inputs, folder):
     import torch
 
     from angelslim.compressor.quant.ckpt_convert import run_calibration
+    from angelslim.compressor.quant.vllm_calib.llm import flatten_angelslim_yaml
 
     calib = config.compression_config.calibrate
     tp = calib.tp_size
     if torch.cuda.device_count() < tp:
-        raise RuntimeError(f"need {tp} visible GPUs; adjust base.calibrate.tp_size or allocation")
-    if not (calib.args or {}).get("hy4_text_only") and read_json(
-        Path(config.model_config.model_path) / "config.json"
-    ).get("vision_config"):
+        raise RuntimeError(f"need {tp} visible GPUs; adjust calibrate.tp_size or allocation")
+    # Both subprocesses re-read -c. Use the exact resolved inputs used for the
+    # cache key, including any derived Hessian filter and checked HF overrides.
+    model = Path(config.model_config.model_path).resolve()
+    options = flatten_angelslim_yaml(
+        {
+            "model": {"model_path": str(model)},
+            "dataset": inputs["dataset"],
+            "compression": {"calibrate": inputs["calibrate"]},
+        }
+    )
+    path = folder / "collector.yaml"
+    path.write_text(yaml.safe_dump(options), encoding="utf-8")
+    if not options.get("language_model_only") and read_json(model / "config.json").get(
+        "vision_config"
+    ):
         subprocess.run(
             [
                 sys.executable,
@@ -174,7 +185,7 @@ def collect(config, path, folder):
             check=True,
         )
     bind_cache(config, folder)
-    run_calibration(config, str(path))
+    run_calibration(config, str(path), model_check=inputs.get("model_check"))
 
 
 def check_cache(folder, inputs):
@@ -192,7 +203,7 @@ def check_cache(folder, inputs):
                 raise ValueError(f"empty MTP statistics in {folder}")
 
 
-def calibrate(config, path, manifest):
+def calibrate(config, manifest):
     cache = Path(manifest["cache_dir"])
     cache.parent.mkdir(parents=True, exist_ok=True)
     with cache.with_suffix(".lock").open("a") as lock:
@@ -202,7 +213,7 @@ def calibrate(config, path, manifest):
             # treats the mere presence of metadata files as a cache hit.
             with TemporaryDirectory(dir=cache.parent) as tmp:
                 folder = Path(tmp)
-                collect(config, path, folder)
+                collect(config, manifest["inputs"], folder)
                 check_cache(folder, manifest["inputs"])
                 folder.rename(cache)
         else:
@@ -338,7 +349,7 @@ def produce(config, manifest, run, resume=False, max_gptq_fallbacks=0):
         try:
             if manifest["cache_dir"]:
                 stage(run, name, "calibrating", manifest["cache_dir"])
-                calibrate(config, path, manifest)
+                calibrate(config, manifest)
             stage(run, name, "quantizing", f"{manifest['pipeline']}: {manifest['method']}")
             if manifest["pipeline"] == "PTQ":
                 native_ptq(path, ckpt, manifest)

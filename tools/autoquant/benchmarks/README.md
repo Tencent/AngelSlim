@@ -1,37 +1,35 @@
-# Downstream evaluation
+# AutoQuant downstream comparisons
 
-Use the same `tasks.yaml`, decoding settings and data for the BF16 baseline and each
-shortlisted candidate. This is separate from [KL validation](../judger/README.md).
-See [how public quantized model cards choose tasks](SUITES.md) for examples.
+[run.py](run.py) measures one checkpoint per call. Use the same `tasks.yaml`, decoding
+settings and data for the BF16 baseline and each shortlisted candidate. This is separate
+from [KL validation](../judger/README.md).
+
+The [evaluation package](../../../evaluation/local_lmeval.py) owns task loading, grading
+and per-subject or length-bucket scores. AutoQuant selects the runtime, records the paired
+protocol and applies [drop budgets](results.py) when tracking candidates.
 
 ## Dataset inventory
 
-The following adapters operate on **user-provided** data. The names in backticks are
-subcommands of [adapters/prepare.py](adapters/prepare.py), not lm-eval task names.
-For source examples packaged with AngelSlim, see the [repository inventory](../../../dataset/README.md).
-
-- [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc) (`arc-challenge`) and
-  [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) (`mmlu-pro`):
-  `choice_letter`, greedy one-token exact accuracy, no extra chat template.
-- [MathArena Apex 2025](https://huggingface.co/datasets/MathArena/apex_2025) (`apex`):
-  12 problems, `math_boxed`, limited local arithmetic equivalence, **CC BY-NC-SA 4.0**.
-- [Pencil Puzzle Bench](https://huggingface.co/datasets/bluecoconut/pencil-puzzle-bench)
-  (`pencil --board`): `golden_30` or `golden_300`; `pencil_board` verifies the final state
-  using ppbench and Node.js. Plain move-list equality is diagnostic only.
-- [OpenAI MRCR](https://huggingface.co/datasets/openai/mrcr) (`mrcr`): 2/4/8 needles;
-  strict prefix then similarity. Keep length bins and tokenizer conventions separate.
-- [AA-LCR](https://huggingface.co/datasets/ArtificialAnalysis/AA-LCR) (`aa-lcr`):
-  documents plus questions; [generate.py](generate.py) produces answers for separate judging.
-- [CritPt](https://huggingface.co/datasets/CritPt-Benchmark/CritPt) (`critpt`, `critpt-pack`):
-  generate and package responses only. No execution, submission or local accuracy.
+- [Dataset inventory](../../../dataset/README.md#evaluation-datasets) and
+  [source revisions and licenses](../../../dataset/NOTICE.md).
+- Long-context data preparation: [AA-LCR](../../../dataset/aa_lcr/README.md)
+  and [MRCR](../../../dataset/mrcr/README.md).
+- [Benchmark evaluation](../../../evaluation/README.md): graders, optional
+  dependencies and answer generation for AA-LCR and CritPt.
+- [Choosing tasks](../../../evaluation/README.md#choosing-non-agent-tasks-for-quantization): match tasks to the workload and keep final tests separate.
 
 ARC-Easy, GSM8K, MMLU, HellaSwag and other cached lm-eval tasks may also be used with
 the pinned harness's actual leaf task and metric key. For custom MATH-500, AIME, BBEH
-or multilingual protocols, supply an explicit conversion and matching grader or keep
+or multilingual MMMLU protocols, supply an explicit conversion and matching grader or keep
 the scores external. There is no implicit downloader or official scorer for these suites.
 Record the release, license, split, sample count, prompt and decoding policy, and each
 drop budget **before** tuning. A required generation-only task stays pending until separately
 graded; the local tracker cannot certify that external requirement.
+
+Use independent development rows for iteration even if the same dataset has a
+published test split. Compare BF16 and the candidate on the same selected IDs, not
+different shards. Keep intermediate experiments on a separate run path if they use
+only a subset of the agreed tasks. A passing subset does not certify omitted tasks.
 
 ## Task configuration
 
@@ -50,33 +48,25 @@ tasks:
   #   allowed_drop: null
 ```
 
-`data_path` is relative to the YAML. Each line is a JSON object with non-empty string
-fields `prompt` and `answer`. The local adapter uses greedy generation. Exact match
-ignores leading/trailing whitespace only. Optional local fields:
-
-- `grader`: `exact_match` (default), `choice_letter`, `math_boxed` and `json_equal` use `exact_match,none`.
-  `pencil_board` uses `pencil_board,none`; `mrcr` uses `mrcr,none`.
-- `until`: stop strings, default `["\n"]` for `exact_match`, `[]` otherwise.
-  MRCR and `choice_letter` do not allow extra stop strings.
-- `max_gen_toks`: positive integer, default 64 (always 1 for `choice_letter`).
-  Set this explicitly for long answers.
-
-`math_boxed` extracts the last `\boxed{...}` / `\fbox{...}` or a bare expression. A
-bounded arithmetic parser supports numbers, fractions, π, simple roots and small powers;
-SymPy compares the resulting values. Unsupported references abort before inference,
-unsupported predictions score zero. This local diagnostic is not the MathArena grader.
-`json_equal` compares raw or fenced JSON values, not the semantics of a puzzle solution.
-A local test file cannot supply few-shot demonstrations. Named tasks use lm-eval's own
-grading and splits. Use individual task names, not aggregate groups. Missing or
-unavailable scores are not zeros.
+`data_path` is relative to the YAML and selects a local `prompt` / `answer` JSONL.
+See [local scoring](../../../evaluation/README.md#local-scoring) for `grader`,
+`until`, `max_gen_toks` and compatible metric keys. Never supply test rows as few-shot
+demonstrations. Use individual named tasks, not aggregate groups. Missing or unavailable
+scores are not zeros. `run.py` rejects generation-only rows, legacy placeholder answers
+and drop budgets on diagnostic puzzle move-list comparisons.
 
 ```bash
 AQ=tools/autoquant
+DATA="$PWD/local-data"
+MODEL="$DATA/bf16"
 RUN_DIR="$PWD/runs/demo"
-bench=(python3 "$AQ/benchmarks/run.py" --run-dir "$RUN_DIR" --config /data/tasks.yaml --tp 1)
-"${bench[@]}" --baseline --model /path/to/bf16
-# After export, BF16 control and candidate KL scoring:
-"${bench[@]}" --variant anchor --model "$RUN_DIR/checkpoints/anchor/out"
+SAVE_ROOT="$RUN_DIR/checkpoints"
+v=anchor
+kernels=()  # Use the same candidate-only flags as in the KL run.
+bench=(python3 "$AQ/benchmarks/run.py" --run-dir "$RUN_DIR" --config "$DATA/tasks.yaml" --tp 1)
+"${bench[@]}" --baseline --model "$MODEL"
+# Run downstream tasks for a shortlisted candidate after the separate KL comparison.
+"${bench[@]}" --variant "$v" --model "$SAVE_ROOT/$v/out" "${kernels[@]}"
 python3 "$AQ/track.py" --run-dir "$RUN_DIR"
 ```
 
@@ -92,8 +82,9 @@ No remote judge or automatic approval for executing generated code is used.
 
 - The baseline is `baseline/metrics.json`; results are `eval/<variant>/metrics.json`.
   Summaries record only metrics, settings, identities, counts and sample fingerprints.
-  The tracker checks those against the local KL control and, when available, the PTQ
-  manifest and stage record. `--baseline-json` selects an existing compatible baseline.
+  The tracker checks those against the local KL control. Standalone results can show
+  a passing score, but selection requires a matching PTQ manifest and a `done` record.
+  `--baseline-json` selects an existing compatible baseline.
 - `score = raw metric × scale`. With a fractional accuracy and `scale: 100`, a budget
   is in percentage points. Use `scale: 1` for metrics already in the desired units.
   Set `allowed_drop` only from an explicit budget. Zero is strict; `null` is unassessed.
@@ -106,14 +97,14 @@ No remote judge or automatic approval for executing generated code is used.
 ## Optional final holdout
 
 Before tuning, specify the validation and holdout budgets in their respective task files.
-Select the model using validation only and record the decision. To require an additional
-test set, reserve `RUN_DIR/holdout` for the final BF16 and finalist results. For example:
+To require an additional test set, create `"$RUN_DIR/holdout"` **before** the search.
+Select one finalist using validation only and record the decision. Then run:
 
 ```bash
 v=anchor  # replace with the locked selection
 final=(python3 "$AQ/benchmarks/run.py" --run-dir "$RUN_DIR/holdout" \
-       --config /data/holdout_tasks.yaml --tp 1)
-"${final[@]}" --baseline --model /path/to/bf16
+       --config "$DATA/holdout_tasks.yaml" --tp 1)
+"${final[@]}" --baseline --model "$MODEL"
 "${final[@]}" --variant "$v" --model "$RUN_DIR/checkpoints/$v/out" "${kernels[@]}"
 python3 "$AQ/track.py" --run-dir "$RUN_DIR"
 ```
@@ -124,46 +115,38 @@ eligible or receive a card. An identical sample-set fingerprint is rejected. Ens
 splits are disjoint at data preparation time; aggregate hashes cannot detect partial overlap.
 Do not tune further on the holdout, even if the selected model fails.
 
+## Generation only
+
+For native vLLM use [generate_answers.py](../../../evaluation/generate_answers.py) directly.
+When an AA-LCR or CritPt run needs the same text-mode options or QDQ as the KL run,
+replace `python3 evaluation/generate_answers.py` with
+`python3 tools/autoquant/benchmarks/run.py generate`. Keep the same generation arguments.
+Using the variables from [Task configuration](#task-configuration) and a prepared CritPt pack:
+
+```bash
+PACK="$RUN_DIR/inputs/critpt"
+gen=(python3 tools/autoquant/benchmarks/run.py generate --model "$SAVE_ROOT/$v/out" \
+     --prompts "$PACK/prompts.jsonl" --max-model-len 32768 --max-gen-toks 8192 \
+     "${kernels[@]}")
+"${gen[@]}" --preflight
+"${gen[@]}" --output "$PACK/$v.jsonl"
+```
+
+This writes responses and a manifest with the observed per-rank kernel profiles.
+It does not grade responses, change the candidate's stage or write `metrics.json`.
+Use a new output filename for every comparison.
+
 ## Public holdout adapters
 
-Adapters live under [`adapters/prepare.py`](adapters/prepare.py). They convert **already
-local** exports into scored JSONL or generation-only packs. Datasets are not
-vendored in this repository. Prepare once under `runs/` or another ignored path, lock the
-budget before search, and never retune on the holdout.
+Prepare the files once with the [dataset scripts](../../../evaluation/README.md#prepare-local-tasks)
+or the [combined CLI](../../../evaluation/prepare_eval_data.py). Do not count the bundled
+ARC-Challenge or MMLU-Pro validation rows as independent test results.
+The combined CLI's `example-yaml` command includes Apex and board replay. The following examples show
+how to compare already rendered tasks in separate groups. They do not replace a complete
+holdout run. Keep model-specific text-mode options and context limits identical within
+each pair and omit `--apply-chat-template`.
 
-```bash
-HOLD=/path/to/local/holdouts
-MODEL=/path/to/local/checkpoint
-PREP=(python3 tools/autoquant/benchmarks/adapters/prepare.py)
-GEN=(python3 tools/autoquant/benchmarks/generate.py --model "$MODEL")
-"${PREP[@]}" example-yaml --output "$HOLD/tasks.yaml"
-```
-
-Use only authorized data. The example is a template, not an automatically selected suite.
-Remove unavailable tasks before starting a group. `generate.py` is for **AA-LCR and
-CritPt only**. It applies the chat template once and rejects oversized requests. Add
-`--preflight` instead of `--output` to check token counts without loading weights.
-Generation saves a new JSONL and a `.manifest.json` with settings and input hashes;
-`finish_reason: length` is a capped output. Neither this manifest nor any external
-judge result enters `track.py`. Do not feed `gold.jsonl` or templates to the model
-as answers. `run.py` rejects generation-only rows and legacy placeholder answers.
-
-### ARC-Challenge and MMLU-Pro: one-letter protocol
-
-Prepare the original [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc)
-and [MMLU-Pro](https://huggingface.co/datasets/TIGER-Lab/MMLU-Pro) test exports locally.
-The adapter preserves the original option order and variable option count. Numeric
-ARC labels map to letters by position; MMLU-Pro's `answer_index` must agree with
-`answer`. Do not mix these test examples into calibration, KL or recipe selection.
-
-```bash
-"${PREP[@]}" arc-challenge --input /data/ARC-Challenge/test*.parquet \
-  --hf "$MODEL" --no-thinking --output "$HOLD/arc.jsonl"
-"${PREP[@]}" mmlu-pro --input /data/mmlu/data/test*.parquet \
-  --hf "$MODEL" --no-thinking --output "$HOLD/mmlu.jsonl"
-```
-
-Save `choices.yaml` in `$HOLD`:
+For ARC-Challenge and MMLU-Pro, save `choices.yaml` beside the prepared files:
 
 ```yaml
 tasks:
@@ -172,92 +155,19 @@ tasks:
 ```
 
 ```bash
-choices=(python3 tools/autoquant/benchmarks/run.py --config "$HOLD/choices.yaml" \
+HOLD="$RUN_DIR/inputs"
+choices=(python3 "$AQ/benchmarks/run.py" --config "$HOLD/choices.yaml" \
          --run-dir "$RUN_DIR/choices" --max-model-len 2048 --batch-size 1)
 "${choices[@]}" --baseline --model "$MODEL"
-"${choices[@]}" --variant "$v" --model "$SAVE_ROOT/$v/out" "${kernels[@]}"
+"${choices[@]}" --variant "$v" --model "$RUN_DIR/checkpoints/$v/out" "${kernels[@]}"
 ```
 
-The renderer uses one user turn, an answer prefix (`The correct answer is (`) and
-one unconstrained greedy token. Invalid letters count as incorrect. `--no-thinking`
-requests `reasoning_effort="no_think"` for `HYV4VLForConditionalGeneration` and
-`enable_thinking=False` otherwise. Verify that the template implements the option.
-For [HY V4 VL text mode](../README.md#hy-v4-vl-text-only), include the same
-`"${hy[@]}"` options in both runs, replacing `--max-model-len 2048`. Do not add
-`--apply-chat-template` at inference. The vLLM runner checks the prepared token
-hashes, single-token letters and available context; choose a larger context if
-the checkpoint template needs it. Subject breakdowns are saved under `buckets`.
-This is a paired, zero-shot comparison, **not** the standard few-shot or CoT leaderboard.
-
-### MathArena Apex 2025
-
-- Source: [`MathArena/apex_2025`](https://huggingface.co/datasets/MathArena/apex_2025)
-  (12 final-answer problems). License **CC BY-NC-SA 4.0** — non-commercial; do not commit
-  the converted JSONL into the open repo.
-- Grader: `math_boxed` (local SymPy). For leaderboard-identical parsing, use the upstream
-  [MathArena](https://github.com/eth-sri/matharena) tooling separately and keep AutoQuant
-  off that path.
-
-```bash
-"${PREP[@]}" apex --input /data/apex_2025.jsonl --output "$HOLD/apex_2025.jsonl"
-# or, when explicitly allowed:
-# "${PREP[@]}" apex --allow-downloads --output "$HOLD/apex_2025.jsonl"
-```
-
-### Pencil Puzzle Bench
-
-- Source: [`bluecoconut/pencil-puzzle-bench`](https://huggingface.co/datasets/bluecoconut/pencil-puzzle-bench)
-  (`golden_30.jsonl` / `golden_300.jsonl`). License **MIT**.
-- `--board` uses the upstream [`ppbench`](https://github.com/approximatelabs/pencil-puzzle-bench)
-  puzzle engine: render rules and a board without reading the solution, replay one JSON
-  list of play actions in a fresh puzzle and check the final board. Alternative valid
-  solutions can score. Invalid action formats score zero. This is a local **single-turn**
-  text protocol, not an agent benchmark or a reproduction of every upstream prompt.
-- Install optional `ppbench==0.1.0` and Node.js (tested with 24). Ensure Node is on
-  `PATH`, with the bundled pzpr.js available offline. Use a separate environment or
-  dependency directory for this task. The board-only imports require `javascript`
-  and `gymnasium`; the agent clients declared by the full package are not used.
-
-```bash
-export npm_config_offline=true
-"${PREP[@]}" pencil --input /data/golden_30.jsonl --board --output "$HOLD/pencil_golden_30.jsonl"
-```
-
-Set `grader: pencil_board`. Without `--board`, the legacy `json_equal` mode compares a
-specific move list for diagnostics only. It cannot be assigned an `allowed_drop` budget.
-
-### CritPt
-
-- Source: [`CritPt-Benchmark/CritPt`](https://huggingface.co/datasets/CritPt-Benchmark/CritPt).
-- Test-only physics problems. AutoQuant does **not** execute generated code, call an API
-  or assign local correctness. Review the output format before any separate use of the
-  [official evaluation pipeline](https://github.com/CritPt-Benchmark/CritPt_Eval).
-
-```bash
-"${PREP[@]}" critpt --input /data/critpt.parquet --output "$HOLD/critpt"
-"${GEN[@]}" --prompts "$HOLD/critpt/prompts.jsonl" --max-model-len 32768 \
-  --max-gen-toks 8192 --output "$HOLD/critpt/generations.jsonl"
-"${PREP[@]}" critpt-pack \
-  --templates "$HOLD/critpt/templates.json" \
-  --generations "$HOLD/critpt/generations.jsonl" \
-  --output "$HOLD/critpt/batch_submission.json" \
-  --model my-local-checkpoint
-```
-
-Each `generations.jsonl` line needs `problem_id` and `generated_code` (or `completion`).
-The packer rejects unknown/duplicate IDs, incomplete batches, non-stop finish reasons and
-mixed model IDs. It does not verify Python syntax or correctness.
-
-### AA-LCR and MRCR
-
-Use the [long-context guide](adapters/LONG_CONTEXT.md) for the input layout, dataset
-revisions, template, source of the length bins and anti-truncation checks. AA-LCR needs
-external equality judging. MRCR is scored locally with a strict prefix gate followed by
-`SequenceMatcher.ratio()`. For a prepared MRCR file:
+For [prepared MRCR](../../../dataset/mrcr/README.md), save `mrcr.yaml` next to
+`mrcr.jsonl`, using the same generation allowance and context as in preparation:
 
 ```yaml
 tasks:
-  mrcr_2needle:
+  mrcr:
     data_path: mrcr.jsonl
     grader: mrcr
     metric: mrcr,none
@@ -265,13 +175,13 @@ tasks:
     allowed_drop: null
 ```
 
-Use a **separate** group and the same model settings for both measurements. Do not
-add `--apply-chat-template`; the conversation has already been rendered. `buckets`
-in `metrics.json` breaks down the scores by tokenizer, needle count and length.
-
 ```bash
-long=(python3 tools/autoquant/benchmarks/run.py --config "$HOLD/mrcr.yaml" \
-      --run-dir "$RUN_DIR/mrcr" --max-model-len 40960 --max-num-seqs 1 --batch-size 1)
+long=(python3 "$AQ/benchmarks/run.py" --config "$HOLD/mrcr.yaml" \
+      --run-dir "$RUN_DIR/mrcr" --max-model-len 32768 --max-num-seqs 1 --batch-size 1)
 "${long[@]}" --baseline --model "$MODEL"
-"${long[@]}" --variant "$v" --model "$SAVE_ROOT/$v/out" "${kernels[@]}"
+"${long[@]}" --variant "$v" --model "$RUN_DIR/checkpoints/$v/out" "${kernels[@]}"
 ```
+
+`buckets` in `metrics.json` breaks down one-letter scores by subject and MRCR scores
+by tokenizer convention, needle count and length. These examples have no budget;
+record an explicit `allowed_drop` before using a task as a gate.

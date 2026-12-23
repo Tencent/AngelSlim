@@ -5,6 +5,7 @@
 import argparse
 import fcntl
 import json
+import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,11 +13,7 @@ from pathlib import Path
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.autoquant.judger.artifacts import (  # noqa: E402
-    read_json,
-    variant_name,
-    write_json,
-)
+from evaluation.data_utils import read_json, write_json  # noqa: E402
 
 STAGES = (
     "pending",
@@ -30,6 +27,12 @@ STAGES = (
     "failed",
 )
 ARTIFACTS = ("config", "ckpt", "kl", "eval", "manifest")
+
+
+def variant_name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name):
+        raise ValueError(f"expected a single variant name, got {name!r}")
+    return name
 
 
 def variant_dir(run_dir, variant):

@@ -6,14 +6,12 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from tools.autoquant.judger.artifacts import read_json
+from evaluation.data_utils import read_json
 from tools.autoquant.quant.adapters import detect
 from tools.autoquant.quant.adapters.base import EXPERT, TRUNK, VISION
 from tools.autoquant.quant.formats import PTQ_METHODS
 
 CALIB_ARGS = {
-    "hy4_text_only",
-    "bf16_expert_offload_gb",
     "attention_backend",
     "gpu_memory_utilization",
     "max_num_batched_tokens",
@@ -36,6 +34,14 @@ def allowed(obj, keys, label):
 
 def profile(model, index):
     return detect(read_json(model / "config.json"), index)
+
+
+def calibration_args(cfg, adapter):
+    args = (cfg["compression"].get("calibrate") or {}).get("args") or {}
+    allowed(
+        args, CALIB_ARGS | adapter.calibration_keys | {"modules", "enable_mtp"}, "calibrate.args"
+    )
+    return adapter.calibration_args(cfg, args)
 
 
 def calibration(comp):
@@ -155,26 +161,10 @@ def verify(config, index, max_fallback=None):
     groups = {g.name: g for g in built}
     router = Router(built, spec.ignore)
     ignored = [compile_pattern(p) for p in spec.ignore]
-    args = (comp.get("calibrate") or {}).get("args", {})
-    if "hy4_text_only" in args and type(args["hy4_text_only"]) is not bool:
-        raise ValueError("hy4_text_only must be a boolean")
-    if args.get("hy4_text_only"):
-        from angelslim.compressor.quant.vllm_calib.hy4_text import (
-            expert_offload,
-            text_options,
-        )
-
-        text_options(spec.model_path)
-        expert_offload(args.get("bf16_expert_offload_gb", 0))
-        if args.get("enable_mtp") or any(k.startswith(("mtp_", "dfly_")) for k in groups):
-            raise ValueError(
-                "HY4 text-only calibration requires a trunk recipe without MTP or DFly"
-            )
-    elif "bf16_expert_offload_gb" in args:
-        raise ValueError("bf16_expert_offload_gb requires hy4_text_only")
+    args = calibration_args(config, adapter)
     collect_h = any(g.algorithm == "gptq" for g in built)
     if collect_h and not args.get("modules"):
-        raise ValueError("GPTQ needs a collection filter; generate the candidate first")
+        raise ValueError("GPTQ needs a collection filter")
     hooks = re.compile(args["modules"]) if collect_h else None
     hits = {g.name: set() for g in built}
     routed = defaultdict(dict)
@@ -185,8 +175,6 @@ def verify(config, index, max_fallback=None):
             raise ValueError("offline Smooth plans cannot be shared by the search cache")
         if group.fmt.group <= 0 and group.algorithm == "gptq":
             raise ValueError(f"{group.name}: GPTQ group size must be positive")
-        if group.alphas and group.fmt.name.startswith("mx"):
-            raise ValueError(f"{group.name}: avoid alpha_list for MX formats")
         if group.alphas and group.fmt.name == "int8_channel":
             raise ValueError("int8_channel does not support alpha_list")
         if any(not math.isfinite(a) or a <= 0 for a in group.alphas or ()):
@@ -197,8 +185,8 @@ def verify(config, index, max_fallback=None):
         group = router.route(name)
         layer = adapter.trunk_layer(name)
         if group:
-            if args.get("hy4_text_only") and layer is None:
-                raise ValueError(f"HY4 text-only mode cannot quantize non-trunk module: {name}")
+            if args.get("language_model_only") and layer is None:
+                raise ValueError(f"text-only mode cannot quantize non-trunk module: {name}")
             if re.match(VISION, name) or (TRUNK.match(name) and layer is None):
                 raise ValueError(f"protected module routed to {group.name}: {name}")
             if group.fmt.needs_act_stats and ".mlp.experts." not in name:
