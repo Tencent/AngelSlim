@@ -380,6 +380,11 @@ class GPTQ:
 
     @torch.no_grad()
     def run(self, dataloader):
+        # Imported here: ckpt_convert imports modules, which imports this package.
+        from ...ckpt_convert.convert import compile_pattern
+
+        # Match the full layer name, as PTQ does: a substring or ``re:<regex>``.
+        ignore_matchers = [compile_pattern(p) for p in self.ignore_layers]
         for model_module in self.layers:
             model_module.eval()
 
@@ -439,7 +444,8 @@ class GPTQ:
                 self.native_inp_caches = {}
             print_info("GPTQMoe start layer {}".format(i))
             for name in subset:
-                if any(ignore in name for ignore in self.ignore_layers):
+                full_name = f"{self.layers_block_name}.{i}.{name}"
+                if any(match(full_name) for match in ignore_matchers):
                     continue
                 if "gptaq" in self.quant_algo:
                     self.native_inp_caches[name] = []
