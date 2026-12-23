@@ -124,7 +124,7 @@ class LossFilter:
             custom_filter_tokens: custom filter tokens, will override preset values
 
         Returns:
-            filtered average loss
+            Per-token losses for the remaining labels.
         """
         # Get the list of tokens to filter
         if custom_filter_tokens is not None:
@@ -136,9 +136,12 @@ class LossFilter:
         loss_flat = loss.view(-1)
         labels_flat = labels.view(-1)
 
-        # Create mask for valid tokens
-        # First exclude padding tokens
-        valid_mask = labels_flat != self.processor.tokenizer.pad_token_id
+        # Cross-entropy returns zero at ignored next-token labels. Exclude
+        # those positions from the denominator when callers average the loss.
+        valid_mask = labels_flat != -100
+        pad_token_id = self.processor.tokenizer.pad_token_id
+        if pad_token_id is not None:
+            valid_mask &= labels_flat != pad_token_id
 
         # Exclude special tokens that need to be filtered
         for token_id in filter_tokens:
@@ -147,10 +150,7 @@ class LossFilter:
         # Keep only loss for valid tokens
         filtered_loss = loss_flat[valid_mask]
 
-        # Use assert to check if all tokens are filtered
-        assert (
-            len(filtered_loss) > 0
-        ), "All tokens have been filtered, check your filter configuration"
+        if not filtered_loss.numel():
+            raise ValueError("All tokens have been filtered, check your filter configuration")
 
-        # Return average loss
         return filtered_loss
