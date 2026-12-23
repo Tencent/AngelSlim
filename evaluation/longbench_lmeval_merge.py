@@ -21,7 +21,7 @@ map, recomputed ``delta_vs_dense`` on the overall score, and a
 ``complete``/``problems`` accounting over the requested variant set.
 
 A stale per-variant JSON (a hard-killed variant leaving a prior run's file) is
-rejected: every part must carry the SAME ``env.git_sha`` as the first part.
+rejected: parts must agree on the benchmark inputs and the recorded git revision.
 """
 
 from __future__ import annotations
@@ -30,6 +30,19 @@ import argparse
 import json
 import os
 import sys
+
+BENCHMARK_FIELDS = (
+    "task",
+    "protocol",
+    "harness",
+    "truncation",
+    "greedy",
+    "model",
+    "model_type",
+    "head_dim",
+    "max_len",
+    "dataset",
+)
 
 
 def main() -> int:
@@ -57,6 +70,14 @@ def main() -> int:
         if unexpected:
             problems.append({"variant": v, "reason": f"unexpected variants: {sorted(unexpected)}"})
             continue
+        # Separate GPUs may differ, but a delta is meaningful only for the same inputs.
+        if merged is not None:
+            mismatches = [k for k in BENCHMARK_FIELDS if part.get(k) != merged.get(k)]
+            if mismatches:
+                problems.append(
+                    {"variant": v, "reason": f"incompatible benchmark fields: {mismatches}"}
+                )
+                continue
         # Reject a stale per-variant JSON: every part must share the run's git_sha.
         part_sha = part.get("env", {}).get("git_sha")
         if seed_sha is None and part_sha is not None:
@@ -72,24 +93,7 @@ def main() -> int:
             continue
         # First successful part seeds the shared top-level metadata.
         if merged is None:
-            merged = {
-                k: part[k]
-                for k in (
-                    "task",
-                    "protocol",
-                    "harness",
-                    "truncation",
-                    "greedy",
-                    "device",
-                    "model",
-                    "model_type",
-                    "head_dim",
-                    "max_len",
-                    "dataset",
-                    "env",
-                )
-                if k in part
-            }
+            merged = {k: part[k] for k in (*BENCHMARK_FIELDS, "device", "env") if k in part}
         variants_map.update(part.get("variants", {}))
         problems.extend(part.get("problems", []))
 
