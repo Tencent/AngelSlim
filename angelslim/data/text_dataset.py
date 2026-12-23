@@ -108,6 +108,11 @@ class TextDataset(BaseDataset):
             else:
                 # HF CausalLM models shift labels internally; feed labels == input_ids.
                 labels = model_inputs["input_ids"].clone()
+                # Mask padding tokens, same as the JSONL loader.
+                labels[model_inputs["attention_mask"] == 0] = -100
+                if (labels != -100).sum().item() == 0:
+                    # Empty text: nothing to supervise.
+                    continue
 
             data_item = {
                 "input_ids": model_inputs["input_ids"].to(self.device),
