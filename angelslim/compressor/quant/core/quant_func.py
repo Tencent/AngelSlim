@@ -224,8 +224,7 @@ def compute_scales(x, method="abs_max", group_size=-1):
         quant_scale, _ = x.abs().max(dim=-1)
     elif method == "groupwise":
         input_processed = x.view([x.shape[0], x.shape[1] // group_size, group_size])
-        abs_max_values, _ = input_processed.abs().max(dim=-1, keepdim=True)
-        quant_scale = abs_max_values.squeeze()
+        quant_scale, _ = input_processed.abs().max(dim=-1)
     elif method == "dynamic_per_token":
         init_shape = x.shape
         reshaped_x = x.reshape((-1, x.shape[-1]))
@@ -243,6 +242,12 @@ def compute_scales(x, method="abs_max", group_size=-1):
 def fake_quant_dequant(x, method="abs_max", bits=8, group_size=-1):
     bnt = (1 << (bits - 1)) - 1
     quant_scale = compute_scales(x, method=method, group_size=group_size)
+    if method == "abs_max":
+        quant_scale = x.new_tensor(quant_scale)
+    # Keep zero groups at zero without dividing by zero. Per-token scales
+    # already handle this before expanding to the full activation shape.
+    if method != "dynamic_per_token":
+        quant_scale = torch.where(quant_scale == 0, 1, quant_scale)
     if method == "groupwise":
         quant_scale = torch.repeat_interleave(quant_scale, group_size, dim=-1)
         quant_scale = quant_scale.reshape(x.shape)
