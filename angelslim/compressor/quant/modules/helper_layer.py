@@ -591,7 +591,18 @@ class QDQModule(torch.nn.Module):
             self.output_scale = torch.nn.Parameter(self.output_scale, requires_grad=False)
 
     def forward(self, x):
-        if self.input_scale:
+        input_scale = self.input_scale
+        if self.quant_algo == "fp8_dynamic" and input_scale is None:
+            if x.numel():
+                # gemm_fp8 dequantizes in x.dtype. Leave room for the scale to round up.
+                limits = torch.finfo(x.dtype)
+                fp8_max = torch.finfo(torch.float8_e4m3fn).max
+                scale = x.abs().amax() / fp8_max
+                input_scale = scale.clamp(limits.tiny, limits.max * (1 - limits.eps) / fp8_max)
+            else:
+                input_scale = x.new_ones((), dtype=torch.float32)
+            qinput = quantize_activation_per_tensor_fp8(x, input_scale)
+        elif self.input_scale:
             if "fp8" in self.quant_algo:
                 qinput = quantize_activation_per_tensor_fp8(x, self.input_scale)
             elif "int8" in self.quant_algo:
@@ -621,7 +632,7 @@ class QDQModule(torch.nn.Module):
                 weight_scale = self.weight_scale.to(qinput.device)
             output = gemm_fp8(
                 act=qinput,
-                act_scale=self.input_scale,
+                act_scale=input_scale,
                 weight=weight,
                 weight_scale=weight_scale,
                 bias=self.bias,
