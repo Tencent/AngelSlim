@@ -374,6 +374,7 @@ def main() -> int:
         "model_type": model.config.model_type,
         "head_dim": head_dim,
         "max_len": args.max_len,
+        "limit": args.limit,  # Per-task sample count, 0 for the full dataset.
         "dataset": {"id": "Xnhyacinth/LongBench", "group": args.tasks or LONGBENCH_GROUP},
         "env": _env_provenance(),
         "variants": {},

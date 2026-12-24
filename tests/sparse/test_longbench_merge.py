@@ -47,6 +47,7 @@ def test_same_revision_different_benchmark_inputs(tmp_path):
         "env": {"git_sha": "same-commit"},
         "model": "model-a",
         "max_len": 32768,
+        "limit": 0,
         "dataset": {"id": "LongBench", "group": "longbench"},
     }
     dense = dict(common, device="cuda:0", variants={"dense": {"overall": 80}})
@@ -64,6 +65,7 @@ def test_same_revision_different_benchmark_inputs(tmp_path):
     for changes in [
         {"model": "model-b"},
         {"max_len": 8192},
+        {"limit": 20},
         {"dataset": {"id": "LongBench", "group": "subset"}},
         {},
     ]:
@@ -81,4 +83,5 @@ def test_same_revision_different_benchmark_inputs(tmp_path):
         else:
             assert result.returncode == 0
             assert report["complete"]
+            assert report["limit"] == 0
             assert report["variants"]["a_shape"]["delta_vs_dense"] == -5
