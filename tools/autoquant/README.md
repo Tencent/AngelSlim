@@ -19,6 +19,18 @@ compares token distributions. [Dataset preparation](../../dataset/README.md) and
 artifacts, actual kernels and task budgets. All model families use the same
 [calibration CLI](quant/prepare.py) and [quant-search workflow](../../skills/quant-search/SKILL.md).
 
+## Local execution modes
+
+- **Plan:** inspect the model, inputs and resource budget without writing files or starting jobs.
+- **Preflight:** prepare approved inputs, generate candidate YAMLs and stop after
+  `run_ptq.py --dry-run`. This does not load a model on GPUs.
+- **Search:** measure the BF16 task baseline, build the KL reference and run the
+  independent BF16 control. Verify the anchor and one controlled change before
+  expanding the search. Count failed runs and ablations against the agreed budget.
+
+Stop if a required input is missing or the budget runs out. Report the closest
+candidate, measured gaps and untested tasks. Do not publish artifacts automatically.
+
 ## Pick the recipe
 
 Start from an AngelSlim PTQ YAML in `configs/`. Copy it to `RUN_DIR/configs/<variant>.yaml`.
@@ -29,25 +41,150 @@ The YAML stem, output directory and variant name must agree. No search spec is r
 
 For a checked copy with paths filled in, use `quant/genconfig.py --template ...` as below.
 Omit `--template` to select by `config.json` and actual weight names. `--list` shows matches
-without writing. For a batch or layer scan, use an optional [run-local spec](README_cn.md).
-
-- [Qwen](../../skills/quant-search/SKILL.md#qwen): Qwen2/3 Dense defaults to
-  [INT4 GPTQ](../../configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml). Qwen2/3 MoE has separate
-  attention and routed expert groups. Block zero is eligible.
-- [GLM](../../skills/quant-search/SKILL.md#glm): GLM Dense defaults to dynamic
-  FP8. GLM-4 MoE and GLM-5 DSA use the mixed template and exclude flat draft layers.
-- [HY4](../../skills/quant-search/SKILL.md#hy4-flash): use the
-  [Flash template](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml)
-  for MXFP8 linears and block FP8 experts. Keep expert coverage fixed when comparing algorithms.
-  For the text trunk of **HYV4VLForConditionalGeneration** on upstream vLLM, use the
-  [text-only template](../../configs/Hy4/ptq/mixed/Hy4_autoquant_fp8.yaml)
-  and [runtime options](#hy-v4-vl-text-only).
+without writing. For a batch or layer scan, use a [run-local spec](#batch-and-layer-scan).
 
 `PTQWeightOnly` uses the checkpoint converter. `mixed` supports group overrides, layer
 ablations and explicit MoE fallback budgets. `fp8_blockwise` uses its native targets.
 `PTQ` templates use the separate Transformers pipeline; compare whole recipes, not mixed groups.
 Data-free recipes skip calibration. A detected VLM must have a compatible template; only HY4
 image calibration is supported here. All paths produce `<save_root>/<variant>/out`.
+
+The [skill](../../skills/quant-search/SKILL.md) describes the HY4 search policy.
+Use the same tools with the appropriate [adapter](quant/adapters/__init__.py) for other
+models. Do not transfer HY4 layer exclusions or fallback limits to a different family.
+The [converter](../../angelslim/compressor/quant/ckpt_convert/formats/mxfp4.py) supports
+MX exponent search via `alpha_list`; that capability is distinct from the skill's
+instruction to leave MX scale search off.
+
+### Qwen
+
+- Qwen2/3 Dense defaults to [INT4 GPTQ](../../configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml).
+  `dense` covers attention q/k/v/o and MLP gate/up/down, including layer 0.
+  GPTQ needs Hessians only. RTN on this group is data-free.
+- [Qwen2/3 MoE](../../configs/qwen3/ptq/mixed/) separates `attention` from `routed`.
+  To test Linear RTN alone, use `groups: {attention: {algorithm: rtn}}`. The default
+  experts still need input peaks with RTN. Scan `group: attention` for depth sensitivity.
+- Qwen3.5 defaults to a data-free `int8_channel` template. Check other vision
+  architectures for a compatible template and image processor.
+
+### GLM
+
+- Dense text models default to [dynamic FP8](../../configs/glm4/fp8_dynamic/glm4_6-fp8_dynamic.yaml).
+  Check fused `gate_up_proj`, the manifest's `fp8_targets` and exported `weight_scale`
+  tensors. Runtime fusion changes module counts.
+- The [adapter](quant/adapters/base.py) selects a [mixed template](../../configs/glm5/ptq/mixed/)
+  for GLM-4 MoE and GLM-5 DSA. It excludes flat draft layers using the checkpoint depth.
+  `fp8_dense` covers attention, dense MLP and shared experts. Change only the routed group
+  shown by `--list` for an expert comparison. Expert-only recipes have no Linear group to scan.
+- If a candidate needs `--linear-backend triton`, use it for both KL and downstream runs.
+
+### HY4 Flash
+
+Use the [Flash template](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml)
+and the [precision rules](../../skills/quant-search/SKILL.md#22-generate-variant-yamls).
+For a first comparison, keep `moe_fp8` fixed and change only `linear_mxfp8.algorithm`
+to `rtn` in the second copy. Keep only the draft groups present in the index.
+Use a separate group for [HY V4 VL text only](#hy-v4-vl-text-only).
+
+The equivalent batch spec also defines a Linear control, an output projection
+ablation and an expert scale search. Adjust the resource settings to your allocation.
+
+```yaml
+base:
+  template: configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml
+  dataset: {data_path: calibration/ptq_data.jsonl, max_seq_length: 16384, num_samples: 0}
+  calibrate: {tp_size: 8, max_num_seqs: 2}
+  num_workers: 8
+variants:
+  anchor: {}
+  linear_rtn:
+    groups: {linear_mxfp8: {algorithm: rtn}}
+  moe_control:
+    groups: {linear_mxfp8: {enabled: false}}
+  no_o:
+    groups: {linear_mxfp8: {skip_modules: [o_proj]}}
+  expert_grid:
+    groups: {moe_fp8: {alpha_list: [0.95, 1.0, 1.05]}}
+linear_scan: {anchor: anchor, group: linear_mxfp8, layers: all}
+```
+
+Use `--only anchor linear_rtn` for the first pair. `moe_control` disables only the trunk
+Linear group. `no_o` requires actual `o_proj` matches. `expert_grid` searches the FP8
+expert group only. To see the covered layers in the KL report, pass
+`--layers-of "$RUN_DIR/configs" --group linear_mxfp8` to [report.py](judger/report.py).
+Use the [skill's naming convention](../../skills/quant-search/SKILL.md#naming-convention-required)
+for actual experiments; the short names above label the comparisons.
+
+### Batch and layer scan
+
+Save the spec as `RUN_DIR/spec.yaml` in a fresh group. `base` is shared.
+Each `variants` entry overrides it independently. Paths are relative
+to the spec; template paths can also be relative to the repository root.
+
+This Qwen3 Dense example requires layers 1 and 3 and `o_proj`. Adjust the layer IDs
+and projections to the actual checkpoint.
+
+```yaml
+base:
+  template: configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml
+  dataset: {data_path: calibration/ptq_data.jsonl, max_seq_length: 2048, num_samples: 0}
+variants:
+  anchor: {}
+  no_o:
+    groups: {dense: {skip_modules: [o_proj]}}
+  pair:
+    groups: {dense: {skip_layers: [1, 3]}}
+linear_scan: {anchor: anchor, group: dense, layers: [1, 3]}
+```
+
+After [preparing calibration data](#1-prepare-a-new-experiment-and-preflight-without-gpus),
+use these commands **instead of** the single-template generator:
+
+```bash
+gen=(python3 tools/autoquant/quant/genconfig.py --spec "$RUN_DIR/spec.yaml" --model "$MODEL" \
+     --save-root "$SAVE_ROOT")
+"${gen[@]}" --list
+"${gen[@]}" --only anchor anchor_skip_l1 anchor_skip_l3 no_o
+# Generate the pair only after testing each layer.
+# "${gen[@]}" --only pair
+```
+
+Use `linear_scan` for depth, `no_o` for projection type and `pair` for the combined
+two-layer exclusion. Do not put `skip_layers` on the scan anchor. To isolate one
+projection at specific depths, use a precise `ignore_layers` rule in the full YAML.
+`layers` specifies which layers to quantize; it does not scope `skip_modules`.
+
+### Expert fallback
+
+For the [few-layer example](../../skills/quant-search/SKILL.md#8-complete-command-sequence-a-few-fallback-layers),
+start from a compatible **packed MoE** template, not the Dense or Flash examples above.
+Set `base.fallback_format: mxfp8` and `base.max_fallback_layers` or `base.max_fallback_ratio`.
+Select actual layer IDs from one packed group in `variants.<name>.fallback_layers`.
+Define the control and the error-ranked, contiguous and split sets in that spec.
+Each shell variable in the example must match a `variants` key.
+
+### Calibration quotas
+
+`quant/calib_data.py mix` reads `src` relative to `mix.yaml`. Each `n` counts prepared
+rows, not tokens. The example below assumes seven distinct sources in `main.jsonl`
+and takes eight rows from each. Adapt the labels and quotas to the inputs.
+
+```yaml
+seed: 0
+picks:
+  - {src: main.jsonl, n: 8, where: {source: code}}
+  - {src: main.jsonl, n: 8, where: {source: stem}}
+  - {src: main.jsonl, n: 8, where: {source: science}}
+  - {src: main.jsonl, n: 8, where: {source: math}}
+  - {src: main.jsonl, n: 8, where: {source: logic}}
+  - {src: main.jsonl, n: 8, where: {source: qa}}
+  - {src: main.jsonl, n: 8, where: {source: vision, images: true}}
+```
+
+The mixer samples in declaration order without reusing rows and interleaves the
+selected buckets. `n: 0` takes all remaining matches. Check actual source counts
+before starting: the [HY4 calibration rule](../../skills/quant-search/SKILL.md#31-calibration-data)
+is an instruction to the agent, not a limit enforced by the general-purpose mixer.
 
 ## Prerequisites
 
@@ -230,6 +367,11 @@ content; `chunked` preserves long text without merging examples. Large windows a
 unlimited collection are search options, not defaults. The validation file accepts text,
 messages or `input_ids`, with optional `source` and `id`.
 See [calibration data and cache reuse](../../skills/quant-search/SKILL.md#3-run-quantization).
+The single-file example is a smoke test, not a source mix for a full HY4 search.
+For mixed recipes, inspect `inputs.collector`, `collect_hessian` and `collect_moe_stats`.
+The cache at `SAVE_ROOT/.calibration/<key>` depends on model identity, data, collector
+settings, runtime versions and determinism. Check `inputs.data.sha256` and
+`inputs.calibrate` after changes. Reuse only validated results with the same key.
 The dry run checks routing and any required input data. It does not run vLLM or prove GPU fit.
 For data-free recipes skip `prepare.py` and `--data`. For a native PTQ example, set
 `TEMPLATE=configs/qwen3/ptq/int4_gptq/qwen3-0_6b_int4_gptq.yaml` **before**
@@ -294,6 +436,9 @@ python3 "$AQ/judger/report.py" --kl-dir "$RUN_DIR/kl" --baseline anchor --per-so
 The anchor is a smoke test, not a full search. Use
 [layer scans and controlled fallbacks](../../skills/quant-search/SKILL.md#12-layer-sensitivity)
 to expand the experiment. Use `--resume` for interrupted runs with unchanged inputs.
+Sharded conversion reuses completed shards; native HF PTQ restarts. Use a new variant
+for changed inputs or settings. Check `group_hits`, `quantized_tensors`, `fallback_layers`
+and `gptq_fallbacks`. Do not raise the fallback limit to mask missing Hessians.
 
 ### 4. Evaluate shortlisted variants and report
 
@@ -313,6 +458,10 @@ Check `actual_kernels`, not just the requested flags. Plan the next round from t
 metrics and measured task losses. Record the decision before generating additional variants;
 keep the other settings fixed and use fresh names. For a separate final test, lock the
 selection and run the [holdout gate](benchmarks/README.md).
+`done` records completion. Only a passing result with a matching quantization manifest
+can enter `eligible`. `unassessed` means missing results or budget; `incomparable`
+means mismatched model, samples or execution settings. If reusing a BF16 task baseline,
+give `track.py` and `card` the same `--baseline-json`. The independent KL self-check is still required.
 Use the [decision rules](../../skills/quant-search/SKILL.md#71-acceptance-criteria) before recommending
 a checkpoint. For a passing finalist, run `"${ctl[@]}" card "$v" --note "$evidence"` with
 your measured performance, selection rationale, reproduction steps and limitations. This writes

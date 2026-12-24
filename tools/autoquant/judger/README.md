@@ -123,14 +123,7 @@ Within the returned tokens, ties use ascending token ID (also at the top-k cutof
 sample on either side exceeds `--max-tail` (default `0.10`), its run is diagnostic only:
 no frontier, paired deltas, layer selection or promotion. The cutoff is a conservative
 guard, not an accuracy guarantee. Increase `--k` and rebuild the reference and all scores
-instead of relaxing the threshold after inspecting results.
-For `<anchor>_skip_l<N>` variants use [gen_sensitivity.py](gen_sensitivity.py).
-It writes paired differences by layer and source. See the [metric definitions](#reading-the-scores).
-
-```bash
-python3 tools/autoquant/judger/gen_sensitivity.py --kl-dir "$RUN_DIR/kl" \
-  --base-kl "$RUN_DIR/kl/kl_anchor.json"
-```
+instead of relaxing the threshold after inspecting results. See [Reading the scores](#reading-the-scores).
 
 `report.py --layers-of "$RUN_DIR/configs" --group "$group"` additionally resolves
 the selected trunk layers using the generated YAML, local weight index and the real
@@ -140,16 +133,22 @@ the signed delta and t statistic. Ties count toward `n` only.
 
 ### Sensitivity reports
 
+Add `--sensitivity-dir` to [report.py](report.py) to export sensitivity tables from the
+same paired comparison. `--baseline` accepts a variant name or an external `kl_*.json`.
+The anchor and BF16 control do not appear as sensitivity candidates.
+
 ```bash
-python3 "$J/gen_sensitivity.py" --kl-dir "$RUN_DIR/kl" \
-  --base-kl "$RUN_DIR/kl/kl_anchor.json" --layers-of "$RUN_DIR/configs" \
-  --group "$group" --out "$RUN_DIR/sensitivity"
+python3 "$J/report.py" --kl-dir "$RUN_DIR/kl" --baseline anchor --per-source \
+  --layers-of "$RUN_DIR/configs" --group "$group" \
+  --out "$RUN_DIR/kl/comparison.md" --json-out "$RUN_DIR/kl/pairs.json" \
+  --sensitivity-dir "$RUN_DIR/sensitivity"
 ```
 
 - `sens_per_layer.json` accepts `anchor_skip_l<N>` and legacy `spl2_l<N>` names.
   `sens_variants.json` retains the other controls. Each table belongs to one source.
 - `sens_block4.json` is the compatible block-report filename, not a fixed block size.
-  With YAMLs it reports the symmetric difference between the anchor's routed layer
+  With `--layers-of`, supply YAMLs for the anchor and all candidates. The file reports
+  the symmetric difference between the anchor's routed layer
   set and each candidate's in the chosen group, including scattered selections.
   Without YAMLs, `skip<first>_<last>` and `block<first>_<last>` are labels only.
   No layer count, topic, checkpoint name or empirical score is hard-coded.
@@ -157,7 +156,7 @@ python3 "$J/gen_sensitivity.py" --kl-dir "$RUN_DIR/kl" \
   `sens_linear_ablation.json` or `sens_moe_ablation.json` is diagnostic only.
   All arms must share the same weights and vary exactly one rounding axis.
 - To display a previously recorded Linear Markdown table, use
-  `gen_sensitivity.py --sensitivity-md FILE --out DIR` in a separate directory.
+  `report.py --sensitivity-md FILE --sensitivity-dir DIR` in a separate directory.
   Each `###` section has one pipe table with two label columns followed by numbers,
   `delta (t)` cells or `n/a`. The imported file is marked diagnostic, not paired
   evidence. Never substitute it for the measured JSONs.

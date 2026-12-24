@@ -27,7 +27,6 @@ from tools.autoquant.judger import (
     emulation,
     engine,
     execution,
-    gen_sensitivity,
     kl_score,
     metrics,
     report,
@@ -323,6 +322,7 @@ class Sensitivity(unittest.TestCase):
         samples = [dict(row, fkl=0.25) for row in reversed(self.base["samples"])]
         for variant in ("spl2_l03", "skip08_11", "other"):
             write_json(self.kl / f"kl_{variant}.json", dict(self.base, samples=samples))
+        write_json(self.kl / "kl_bf16.json", dict(self.base, bf16_control=True))
         md = self.work / "linear.md"
         md.write_text(
             "### reasoning\n| group | n | ΔFKL | Δflip |\n|---|---|---|---|\n"
@@ -330,9 +330,19 @@ class Sensitivity(unittest.TestCase):
             "| mlp | 2 | Not measured | - |\n",
             encoding="utf-8",
         )
-        gen_sensitivity.main(
-            ["--kl-dir", str(self.kl), "--base-kl", str(self.anchor), "--sensitivity-md", str(md)]
-        )
+        args = ["--kl-dir", str(self.kl), "--baseline", "base", "--per-source"]
+        args += [
+            "--out",
+            str(self.work / "report.md"),
+            "--json-out",
+            str(self.work / "pairs.json"),
+        ]
+        args += ["--sensitivity-dir", str(self.kl), "--sensitivity-md", str(md)]
+        report.main(args)
+        pairs = read_json(self.work / "pairs.json")
+        self.assertEqual(len(pairs["overall"]), 5)
+        variants = read_json(self.kl / "sens_variants.json")["tables"][0]["rows"]
+        self.assertEqual([r[0] for r in variants], ["other", "skip08_11"])
         layer = read_json(self.kl / "sens_per_layer.json")
         self.assertEqual([t["name"] for t in layer["tables"]], ["code", "reasoning"])
         self.assertEqual(layer["tables"][0]["rows"][0][:2], [3, 2])
@@ -348,7 +358,16 @@ class Sensitivity(unittest.TestCase):
         self.assertEqual(manual["tables"][0]["rows"][1], ["mlp", 2, None, None])
         md.write_text("### invalid\n|a|b|d|\n|---|---|---|\n|x|1|NaN|\n")
         with self.assertRaisesRegex(ValueError, "non-finite"):
-            gen_sensitivity.import_linear_tables(md)
+            report.import_linear_tables(md)
+
+    def test_sensitivity_import_without_kl_and_missing_anchor(self):
+        md = self.work / "linear.md"
+        md.write_text("### topic\n|group|n|delta|\n|---|---|---|\n|attn|1|0.1|\n")
+        dest = ["--sensitivity-dir", str(self.work)]
+        report.main([*dest, "--sensitivity-md", str(md)])
+        self.assertTrue(read_json(self.work / "sens_linear_ablation.json")["diagnostic_only"])
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            report.main([*dest, "--kl-dir", str(self.kl)])
 
     def test_runtime_probes_need_matching_targets_and_are_not_recipe_tables(self):
         for axis, value, output in (
@@ -367,7 +386,8 @@ class Sensitivity(unittest.TestCase):
             )
             folder = self.work / output
             write_json(folder / "kl_probe.json", probe)
-            gen_sensitivity.sensitivity(folder, self.anchor, folder, ablation=True)
+            args = ["--kl-dir", str(folder), "--baseline", str(self.anchor), "--ablation"]
+            report.main([*args, "--sensitivity-dir", str(folder), "--out", str(folder / "out.md")])
             result = read_json(folder / f"sens_{output}_ablation.json")
             self.assertTrue(result["diagnostic_only"])
             self.assertEqual(result["ablation_axis"], axis)
@@ -624,11 +644,13 @@ class LocalFiles(unittest.TestCase):
         subprocess.run(
             [
                 sys.executable,
-                str(ROOT / "tools/autoquant/judger/gen_sensitivity.py"),
+                str(ROOT / "tools/autoquant/judger/report.py"),
                 "--kl-dir",
                 str(self.work),
-                "--base-kl",
+                "--baseline",
                 str(self.work / "kl_anchor.json"),
+                "--sensitivity-dir",
+                str(self.work),
             ],
             check=True,
         )

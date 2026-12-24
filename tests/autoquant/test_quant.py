@@ -26,7 +26,7 @@ from angelslim.compressor.quant.vllm_calib.llm import flatten_angelslim_yaml
 from evaluation import vllm_options
 from evaluation.data_utils import read_json, write_json
 from tools.autoquant import expctl
-from tools.autoquant.judger import execution, gen_sensitivity, metrics
+from tools.autoquant.judger import execution, metrics, report
 from tools.autoquant.quant import calib_data, genconfig, prepare, run_ptq, splice
 from tools.autoquant.quant.adapters import detect
 from tools.autoquant.track import snapshot
@@ -255,8 +255,8 @@ class TestAutoquantProducer(LocalRun):
         cfg["global"]["save_path"] = str(self.run / "checkpoints/control")
         cfg["compression"]["quantization"]["ignore_layers"].append(r"re:model\.layers\.2\.")
         write_yaml(self.run / "control.yaml", cfg)
-        changes = gen_sensitivity._layer_changes("anchor", ["control"], self.run, "fp8_dense")
-        self.assertEqual(changes, {"control": [2]})
+        layers = report.routed_layers(["anchor", "control"], self.run, "fp8_dense")
+        self.assertEqual(report.layer_changes(layers, "anchor"), {"control": [2]})
         self.assertEqual(path.read_bytes(), before)
 
     def test_rejects_invalid_overrides_and_incomplete_groups(self):
@@ -442,10 +442,10 @@ class ModelRoutes(LocalRun):
             self.generate(bad={"fallback_layers": [0]})
         for name, cfg in variants.items():
             write_yaml(self.run / f"{name}.yaml", cfg)
-        changes = gen_sensitivity._layer_changes("anchor", ["skip0_3"], self.run, "dense")
-        self.assertEqual(changes, {"skip0_3": [1, 3, 5, 7]})
+        layers = report.routed_layers(["anchor", "skip0_3"], self.run, "dense")
+        self.assertEqual(report.layer_changes(layers, "anchor"), {"skip0_3": [1, 3, 5, 7]})
         with self.assertRaisesRegex(ValueError, "missing candidate YAML"):
-            gen_sensitivity._layer_changes("anchor", ["missing"], self.run, "dense")
+            report.routed_layers(["anchor", "missing"], self.run, "dense")
 
     def test_depth_and_projection_ablations_are_independent(self):
         keys = attention(4, "q", "o")

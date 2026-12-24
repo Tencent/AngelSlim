@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Select an adapter from the local HF config; never infer a model from a path."""
 
-from .base import TRUNK
-from .glm import GLM
+from .base import GLM, TRUNK, Qwen
 from .hy4 import HY4
-from .qwen import Qwen
 
 FAMILIES = (HY4, Qwen, GLM)
 

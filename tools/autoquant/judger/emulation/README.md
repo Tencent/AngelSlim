@@ -122,8 +122,8 @@ for mode in w wa; do
 done
 python3 "$J/report.py" --kl-dir "$diag" --baseline "$RUN_DIR/kl/kl_bf16.json" \
   --ablation --per-source
-python3 "$J/gen_sensitivity.py" --kl-dir "$diag" --base-kl "$diag/kl_routed_w.json" \
-  --ablation --out "$RUN_DIR/sensitivity/routed"
+python3 "$J/report.py" --kl-dir "$diag" --baseline routed_w \
+  --ablation --sensitivity-dir "$RUN_DIR/sensitivity/routed"
 ```
 
 The second comparison uses `w` as anchor, so the `wa` row measures the extra

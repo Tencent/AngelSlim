@@ -129,9 +129,7 @@ class EntryPointTests(unittest.TestCase):
         tools.extend(
             f"quant/{name}" for name in ("calib_data", "genconfig", "prepare", "run_ptq", "splice")
         )
-        tools.extend(
-            f"judger/{name}" for name in ("build_val_set", "kl_score", "report", "gen_sensitivity")
-        )
+        tools.extend(f"judger/{name}" for name in ("build_val_set", "kl_score", "report"))
         for name in tools:
             script = f"tools/autoquant/{name}.py"
             with self.subTest(script=script):

@@ -20,6 +20,8 @@ class Adapter:
 
     family = ""
     prefixes = ()
+    dense_template = None
+    moe_template = None
     protect_first = False
     require_experts = False
     allowed_formats = None
@@ -38,7 +40,10 @@ class Adapter:
         return re.sub("[^a-z0-9]", "", name.lower()).startswith(cls.prefixes)
 
     def default_template(self):
-        raise ValueError(f"{self.model_type}: specify a compatible base.template")
+        path = self.moe_template if self.moe else self.dense_template
+        if self.vision or path is None:
+            raise ValueError(f"{self.model_type}: specify a compatible base.template")
+        return path
 
     @staticmethod
     def calibration_args(cfg, args):
@@ -78,3 +83,22 @@ class Adapter:
                 raise ValueError("max_fallback_ratio must be between 0 and 1")
             limits.append(int(count * ratio))
         return min(limits, default=0)
+
+
+class Qwen(Adapter):
+    family = "qwen"
+    prefixes = ("qwen",)
+    dense_template = "configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml"
+    moe_template = "configs/qwen3/ptq/mixed/qwen3_moe_mxfp8_nvfp4_gptq.yaml"
+
+    def default_template(self):
+        if self.model_type.startswith("qwen3_5"):
+            return "configs/qwen3_5/int8_channel/qwen3_5_int8_channel.yaml"
+        return super().default_template()
+
+
+class GLM(Adapter):
+    family = "glm"
+    prefixes = ("glm",)
+    dense_template = "configs/glm4/fp8_dynamic/glm4_6-fp8_dynamic.yaml"
+    moe_template = "configs/glm5/ptq/mixed/glm5_fp8_nvfp4_gptq.yaml"

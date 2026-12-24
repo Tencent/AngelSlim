@@ -1,298 +1,327 @@
 ---
 name: quant-search
-description: Search local AngelSlim PTQ recipes for Qwen, GLM and HY4. Compare layer and projection sensitivity, calibrate, export, score with KL and QDQ, validate downstream tasks and resume runs.
+description: Search and evaluate HY4 quantization recipes. Design the search space, generate YAML, run PTQ, score QDQ emulation with KL, JS and top-1 flips, track evaluations and create model cards.
 disable-model-invocation: true
 ---
 
-# AngelSlim quantization search
+# HY4 quantization search workflow
 
-Use the current checkpoint, data and task settings to establish baselines, noise and
-drop budgets. Do not reuse results from a different experiment.
+> This skill describes **how to run the search**. It contains no measured results.
+> Change the base model or recipe and the old numbers no longer apply.
+> Measure on the **current** task: compare BF16 with itself to verify a zero noise
+> floor, then score a known variant to check the setup.
+> Get baseline scores, drop budgets and evaluation noise from the current tasks.
+> Do not reuse historical values from memory.
+
+---
 
 ## Workflow
 
-Use the [task prompt](../../tools/autoquant/PROMPT.md) to confirm the model, calibration
-sources, target precision, priority topics, validation tasks, budgets, devices, time and
-candidate limit. The agent chooses experiments. The CLI runs them and records the evidence.
+Inputs: model path + calibration data (+ supplementary calibration data) + target
+formats + allowed score drop.
 
-1. **Design the search** (§1). Separate weight and activation errors before changing the
-   algorithm, scale search or layer coverage.
-2. **Select calibration data** (§3.1). Check coverage and fill gaps from approved sources.
-3. **Calibrate and quantize** (§§2–3). Collect Hessians (H) and activation peaks as needed.
-   Share statistics only across variants with the same cache key.
-4. **Score** (§4). Shortlist candidates using forward KL and entropy-weighted top-1 flips.
-5. **Evaluate, then create a card** (§§7 and 5). Start with sensitive tasks. Run the full
-   suite only after all screening tasks pass (§7.4).
-6. **Investigate regressions**. Change one factor and repeat from step 3. For persistent
-   losses, score independent development samples from the affected topic (§4.1).
-7. **Stop** when a candidate passes the full suite, the budget runs out or a required
-   input is missing. Report the closest candidate, remaining gaps and untested tasks.
+1. **Search algorithms and analyze sensitivity** (§1). Separate weight sensitivity
+   from activation sensitivity. Decide whether to search scales or skip layers.
+2. **Mix calibration data** (§3.1). Check topic coverage first. Fill missing families
+   from the supplementary data.
+3. **Calibrate and quantize** (§§2–3). Collect the Hessian (H) once for variants
+   that share the same calibration, then quantize in the selected formats.
+4. **Score** (§4). Shortlist the best candidates by KL and entropy-weighted top-1 flips.
+5. **Evaluate and create a model card** (§§5, 7). Test sensitive datasets first.
+   Run the full suite only after **all** of them pass (§7.4). Create the local card
+   after evaluation.
+6. **If a candidate fails**, adjust the algorithm or calibration mix and return to
+   step 3. If a dataset still fails on retest, isolate that dataset for validation
+   (§4.1). Score it separately to identify the affected capability and guide the next round.
+7. Finish only when a candidate **passes the full evaluation**.
 
-Choose the requested mode:
+### States and guards
 
-- **Plan**: read only. Do not create directories or start jobs.
-- **Preflight**: prepare approved data and candidate YAMLs. Stop after `run_ptq.py --dry-run`.
-- **Search**: preflight, measure BF16 downstream results and verify the KL reference with
-  an independent self-check. Start with the anchor and one controlled change. Confirm the
-  exports reload and the scores can resolve the difference before expanding the search.
-  Count failures and ablations against the budget. Never publish artifacts automatically.
+Use the stage names from `expctl.py` (§7.5). **Do not invent a second set of states.**
+Every transition needs evidence. Do not advance without it.
 
-### Stages and prerequisites
-
-Use the `expctl.py` stages (§7.5). Check the evidence before each transition.
-
-| Transition | Required evidence |
+| State → next state | Guard |
 |---|---|
-| `pending` → `calibrating` | `configs/<v>.yaml` passes shard, data and routing checks and needs vLLM collection. |
-| `calibrating` → `quantizing` | Verify the required `hessian_meta.json`, referenced shards and expert statistics (§3.2). |
-| `pending` → `quantizing` | `inputs.collector` is `none` (data-free) or `hf` (calibration inside conversion). |
-| `quantizing` → `quantized` | Check `out/config.json`, weight shards, coverage and fallbacks. `manifest.json` contains `ckpt_id`. |
-| `quantized` → `scoring` | Verify the BF16 task baseline and `baseline/ref/self_check.json`. |
-| `scoring` → `scored` | `kl_<v>.json` is complete and the BF16 self-check passed. |
-| `scored` → `evaluating` | `quality.rankable=true` and the candidate made the shortlist. |
-| `evaluating` → `done` | All required validation tasks finished and `eval/<v>/metrics.json` is complete. |
+| `pending` → `calibrating` | `configs/<v>.yaml` exists and every group's `targets` match at least one tensor. |
+| `calibrating` → `quantizing` | `hessian_meta.json` and `moe_expert_stats.json` exist when required by the recipe. |
+| `pending` → `quantizing` | The recipe requires no separate calibration pass. |
+| `quantizing` → `quantized` | `out/config.json` exists and `config_groups` covers the intended layers. |
+| `quantized` → `scoring` | The exported checkpoint is ready and the BF16 reference has passed its self-check. |
+| `scoring` → `scored` | `kl_<v>.json` is complete and the BF16 noise floor is zero. |
+| `scored` → `evaluating` | KL and entropy-weighted top-1 flips place the candidate in the top N. |
+| `evaluating` → `done` | All required evaluation tasks have finished. Check their scores separately (§7.1). |
 
-**`done` does not mean `pass`.** Record completed runs even when their scores fail the
-budget. Use §7 for acceptance. Creating a card is not a stage.
+Return paths are part of the workflow, not exceptions:
 
-For the next iteration:
+- **`scored` → `quantizing`**: if KL is too high, change the algorithm, format or layer assignment.
+- **`evaluating` → `calibrating`**: if calibration caused the loss on a sensitive dataset,
+  change the mix and **collect H again under a new cache key**. Otherwise the run may reuse stale H.
+- **`evaluating` → `scoring`**: if a retest still fails, isolate that dataset (§4.1)
+  and score it to locate the loss. **Do not keep benchmarking blindly.**
+- **`failed` → `pending`**: resolve the cause (out of memory, unmatched targets,
+  missing images or a load failure) before retrying. Record the reason in `--note`.
 
-- `scored` → `quantizing`: change the algorithm, format or layer selection if KL is poor.
-- `evaluating` → `calibrating`: when coverage, `ctx` or collection limits explain a
-  regression, collect fresh statistics and check `cache_dir`.
-- `evaluating` → `scoring`: isolate a persistent regression by topic (§4.1).
-- `failed` → `pending`: address the cause, such as memory pressure, empty targets,
-  missing images or a load failure. Record it with `--note`.
+---
 
-Use a new name and repeat preflight whenever the config or inputs change. Keep prior results.
+## 0. Tools (read this first)
 
-## 0. Tools
+Use the following tools from the repository root. Paths in the table are relative to
+`tools/autoquant/`. Check the current arguments with `--help`.
+Set `RUN_DIR` to `<WORK_DIR>/<group>` and `SAVE_ROOT` to `<RUN_DIR>/checkpoints`.
+`MODEL` is the BF16 checkpoint, `CALIB` the calibration JSONL, `TASKS` the task
+YAML and `v` the experiment name (§5).
 
-Run from the repository root with authorized local models, data and devices.
-`RUN_DIR=<WORK_DIR>/<group>` groups experiments with one base model, reference and
-evaluation protocol. `SAVE_ROOT` defaults to `RUN_DIR/checkpoints`; `v` names a variant.
-Paths below are relative to `tools/autoquant/`. See `--help` and the file map (§9).
-
-| Task | Tool | Key arguments |
+| Purpose | Tool | Key arguments |
 |---|---|---|
-| Check runtime | `check_runtime.py` | `--model` checks versions, registration and config parsing. |
-| Prepare data | `quant/prepare.py` | `--src` or `--dataset`, `--hf`, `--ctx`, `--mode` |
-| Mix and validate data | `quant/calib_data.py` | `mix -c <quotas> --out <jsonl>`; `check -c <recipe>` or `check --data <jsonl> --hf <model>` |
-| Generate variants | `quant/genconfig.py` | `--template` or `--spec`, `--list`, `--only` |
-| Calibrate and quantize | `quant/run_ptq.py` | `-c`, `--dry-run`, `--resume` |
-| Splice layers | `quant/splice.py` | `--run-dir`, `--base`, `--from`, `--layers` |
-| Build validation data | `judger/build_val_set.py` | `--input`, `--model`, `--per-source`, `--seed` |
-| Score | `judger/kl_score.py`, `judger/score.sh` | `ref`, `score --bf16`, `score --name`; see §4.2. |
-| Compare | `judger/report.py`, `judger/gen_sensitivity.py` | `--kl-dir`, `--layers-of`, `--group`; `--per-source` for reports. |
-| Evaluate | `benchmarks/run.py` | `--config`, `--baseline` or `--variant` |
-| Track and document | `track.py`, `expctl.py` | `--run-dir`; `set`, `ls` and `card` for `expctl.py`. |
-
-When resuming, read `WORK_DIR/MEMORY.md` and `RUN_DIR/<v>/state.json`, then inspect the artifacts:
+| List experiments and inspect progress | `expctl.py` | `--run-dir`, `ls --json` |
+| Create a model card | `expctl.py` | `--run-dir`, `card <variant>`, `--note` |
+| Run a baseline or candidate evaluation | `benchmarks/run.py` | `--config`, `--model`, `--run-dir`, `--baseline` or `--variant` |
+| Check evaluation status and scores | `track.py` | `--run-dir` |
 
 ```bash
-python3 tools/autoquant/expctl.py --run-dir "$RUN_DIR" ls --json
+python3 tools/autoquant/expctl.py --help
+python3 tools/autoquant/benchmarks/run.py --help
 ```
 
-Check `RUN_DIR/configs/<v>.yaml` and `RUN_DIR/<v>/manifest.json` for the recipe, data
-and target counts. Weights live in `SAVE_ROOT/<v>/out/`. Distinguish distribution
-scores in `kl/kl_<v>.json` from downstream results in `eval/<v>/metrics.json`.
+---
 
 ## 1. Design the search space
 
-Set the acceptance criteria before choosing variables. Use the user's per-task budgets
-and required capabilities, not historical scores.
+**Set the criteria first, then choose the variables.**
 
-1. Change **one factor at a time**. Changing Linear and MoE together confounds the result.
-2. Promote routed experts by **whole layer**. Use one scheme for every expert and all
-   gate/up/down projections in that layer. Single-projection probes are diagnostic only.
-3. Confirm the fallback budget first. Test several counts below the cap; the cap is not a target.
-4. See §1.1 for supported settings and §1.2 for layer selection.
+Criteria = the user's drop budget (for example, at most two points) + the topics to
+preserve. **The user and evaluation tasks determine the criteria, not a historical score.**
 
-### 1.1 Quantization algorithms
+Design principles:
 
-#### Identify the pipeline
+1. **Change one group of variables at a time.** If both Linear and MoE change, you
+   cannot attribute the change in KL.
+2. **Apply mixed-precision fallback to whole expert layers.** Change `gate_up_proj`
+   and `down_proj` together. vLLM needs one scheme per routed layer. A single-projection
+   ablation is not a deployable mixed-precision recipe.
+3. **Confirm the fallback budget first.** For a limit of eight layers, for example,
+   compare 2, 3, 4, 6 and 8 where the model permits. **Do not default to the maximum.**
+4. See §1.1 for the search variables and §1.2 for layer selection.
 
-| Setting | Native `PTQ` | `PTQWeightOnly` with `mixed` |
+### 1.1 Quantization algorithm search space
+
+Check the [format implementations](../../angelslim/compressor/quant/ckpt_convert/formats/__init__.py)
+and [recipe checks](../../tools/autoquant/quant/recipe.py) for supported combinations.
+
+#### First identify the pipeline
+
+| | PTQ | PTQWeightOnly |
 |---|---|---|
-| YAML | `compression.name: PTQ`, e.g. `quantization.name: int4_gptq` | `compression.name: PTQWeightOnly`, `quantization.name: mixed` |
-| Algorithm | Selected by `quantization.name` | `algorithm`; the group value overrides the global value |
-| Coverage | One recipe per model | `config_groups` route individual modules |
+| YAML | `name: PTQ` and e.g. `quantization.name: int4_gptq` | `name: PTQWeightOnly` and `quantization.name: mixed` |
+| Algorithm | One method selected by `quantization.name` | `algorithm`, with group overrides |
+| Mixed precision | One recipe for the model | `config_groups` by module |
+| Distinct capabilities | AWQ, GPTAQ | MX formats, scale search, per-group formats |
 
-Use `PTQWeightOnly` for HY4. For Qwen and GLM, check the selected template.
-`PTQWeightOnly / fp8_blockwise` uses its own target suffixes and supports per-layer
-Linear exclusions, not `mixed` group overrides.
+**Use PTQWeightOnly for HY4 quantization search.** The following settings refer to that pipeline.
 
-#### Search variables
+#### Search dimensions
 
-The first four settings belong to `config_groups`. See §3.1 for data mix, context and H limits.
+The first four settings belong to `config_groups` and determine how weights are
+quantized. Layer splicing needs no new quantization pass.
 
-| Variable | Options | How to compare |
+| Dimension | Values | Meaning |
 |---|---|---|
-| Format | `fp8_block`, `int8_channel`, `int4_group`, `mxfp4`, `mxfp8`, subject to model support | Check bit width, scale granularity and activation policy. |
-| Algorithm | `rtn`, `gptq` | Tune `damp` separately from `per_column` vs `static_groups`. |
-| Scale search | `alpha_list` where supported | Compare no search against finite positive values including 1.0. |
-| Grouping | `targets` per group | Assign one format and algorithm to each group. |
-| Layer splicing | Compatible exported checkpoints | Swap isolated expert shards for a quick comparison (§1.2). |
+| 1. Format | `fp8_block`, `int8_channel`, `int4_group`, `mxfp4`, `mxfp8` where supported | Bit width, scale granularity and activation support |
+| 2. Algorithm | `rtn`, `gptq` | Use the supported group algorithms below. |
+| 3. Scale search | `alpha_list` | Compare block scales on formats with adjustable scales. |
+| 4. Module grouping | One format and algorithm per group, routed by `targets` | This is how the YAML expresses mixed precision. |
+| 7. Layer splicing | Combine shards from fully quantized checkpoints | See §1.2. |
 
-`gptq.mode: per_column` compensates after each column. `static_groups` compensates
-later groups after quantizing a full group. `batch_rows` controls conversion memory,
-not calibration sample count. Check the [converter formats](../../angelslim/compressor/quant/ckpt_convert/formats/__init__.py)
-and run the model checks in [recipe.py](../../tools/autoquant/quant/recipe.py).
+#### Hard constraints before writing a config
 
-#### Five configuration rules
+**1. Group algorithms are an allowlist.** The local search accepts `rtn` and `gptq`
+in `config_groups`. AWQ and GPTAQ belong to the other pipeline (`compression.name: PTQ`).
 
-1. Use only `rtn` or `gptq` in the local `mixed` search. Do not put a native PTQ method
-   in `algorithm`.
-2. Check the template's granularity. For `fp8_block`, verify the two-dimensional
-   `block_size` and `scale_fmt`. For `int4_group`, check that `group_size` divides the
-   input width and verify the activation policy. Use a compatible template for each format.
-3. MX block scales use E8M0 powers of two. Compare `alpha_list: [2.0, 1.0, 0.5]` with
-   no search to test exponent offsets. Omit `alpha_list` for `int8_channel`.
-   Scale search minimizes local reconstruction error within one export. It does not
-   measure downstream quality or produce multiple checkpoints.
-4. If `calibrate.args.modules` is absent, the generator derives hooks for GPTQ and
-   input statistics. An explicit filter must cover the targets and their fused aliases.
-5. Store experts separately. `save_name: compressed-tensors` splits fused weights, so
-   counts can increase. Audit each layer, expert and projection, not just successful loading.
+**3. Do not configure `alpha_list` or scale search for MX formats (`mxfp4`, `mxfp8`).**
+Their E8M0 block scales are powers of two. Keep the search budget for formats with
+adjustable block scales, such as `fp8_block` with floating-point scales and `int4_group`.
 
-#### Native PTQ methods
+**4. Do not hand-write `calibrate.args.modules`.** Let the generator derive the
+collection filter from `config_groups`: GPTQ needs H, and formats with static input
+scales need input maxima. An explicit filter overrides inference. A broad filter can
+collect unused per-expert Hessians for RTN draft groups and exhaust memory.
 
-Choose one `quantization.name` per template. These methods do not belong in `config_groups`.
-Paths are relative to [`angelslim/compressor/quant/`](../../angelslim/compressor/quant/).
+**5. Store experts separately.** A loader can ignore unrecognized batched expert
+tensors even when the model loads and generates text. The resulting layers may have
+the wrong weights or remain unquantized. `save_name: compressed-tensors` already
+splits experts. Verify this before changing the export format.
 
-| `quantization.name` | Method | Implementation | Settings |
+#### Algorithms in the other pipeline (not for `config_groups`)
+
+Native `PTQ` dispatches by `quantization.name`. It does not use group `algorithm`
+settings or `config_groups`. The model uses a single recipe. These methods are
+listed for completeness, not as recommendations.
+
+| `quantization.name` | Algorithm | Implementation under `angelslim/compressor/quant/` | Notes |
 |---|---|---|---|
 | `int4_awq` | AWQ | `modules/awq/awq.py` | Activation-aware channel scaling and `mse_range` |
-| `int4_gptq` / `int4_gptaq` | GPTQ / GPTAQ | `modules/gptq/` | Compare `group_size` and `actorder`. |
-| `fp8_static` / `fp8_dynamic` | FP8 | `modules/fp8/` | Verify static vs dynamic activation scales. |
-| `int8_dynamic` | INT8 | `modules/int8/` | Follow the template. |
+| `int4_gptq`, `int4_gptaq` | GPTQ, GPTAQ | `modules/gptq/` | GPTAQ adds outlier handling. |
+| `fp8_static`, `fp8_dynamic` | FP8 | `modules/fp8/` | Static or dynamic activations |
+| `int8_dynamic` | INT8 | `modules/int8/` | Dynamic activations |
 
-See [PTQ_METHODS](../../tools/autoquant/quant/recipe.py) for the full list. Supply a
-`TextDataset` when `need_dataset` is true. Do not add vLLM collection options,
-`linear_scan` or expert fallback settings to native PTQ.
+> **For HY4**, Linear and MoE use different recipes. The mixed-precision search
+> therefore uses `PTQWeightOnly`, not a native `PTQ` algorithm name.
 
-#### Module routing
+#### Module grouping
 
-Each entry in `config_groups` has its own `targets`.
+`config_groups` is a mapping. Each group has its own `targets`:
 
-- `ignore_layers` takes precedence and keeps matching modules in BF16.
-- The first matching group wins. Put narrow rules before broad ones.
-- `re:` uses `re.match`; other patterns match substrings.
-- Preflight rejects zero matches. Nonzero counts alone do not prove correct coverage.
-  Verify the actual layer sets and exported tensors.
+- **`ignore_layers` takes precedence** over every group. Matches stay in BF16.
+- Groups are tested in **declaration order**. The first match wins. There is no
+  specificity score, so **put narrow groups first**.
+- A `re:` prefix means `re.match`. Without it, matching is by substring, not regex.
+- An unmatched pattern can leave intended modules in BF16. The generator rejects
+  empty groups. **Always read back the export and verify the match counts.**
 
 ### 1.2 Layer sensitivity
 
-Separate three questions:
+Which layers or modules should keep higher precision, and how? These are three
+independent questions. **Do not conflate them.**
 
-| Dimension | Question | Output |
-|---|---|---|
-| `layer_id` | Which depths need higher precision? | Layer IDs (§1.2.2) |
-| `layer_type` | Which Linear projections need higher precision? | Module names (§1.2.3) |
-| Error source | Is the error in weights or activations? | Intervention (§§1.2.4–1.2.5) |
+| Dimension | Question | Output | Section |
+|---|---|---|---|
+| 1. `layer_id` (depth) | Which layers need fallback? | Layer IDs | §1.2.2 |
+| 2. `layer_type` (module) | Which Linear types need fallback? | Module names | §1.2.3 |
+| 3. Error source | Are weights or activations sensitive? | Quantization method | §§1.2.4–1.2.5 |
 
-Try to reduce the error before excluding layers. Exclusions can reduce throughput.
+The first two decide **what to skip**. The third decides **how to quantize what
+remains**. Changing scale granularity can be cheaper than skipping a layer.
 
-#### 1.2.1 Screen, then measure
+Use two passes. **Do not jump straight to fine ranking.**
 
-1. Screen layers using available weight error or Hessian-weighted error. Without
-   those diagnostics, sample representative early, middle and late layers.
-2. Within a depth range, measure the KL change for each single-layer exclusion
-   or compatible splice. Score each variant separately.
+#### 1.2.1 Two-pass strategy for `layer_id`
 
-Weight error is a local proxy. It misses depth amplification, routing frequency and
-downstream sensitivity. It cannot reliably order nearby layers or predict a KL budget.
+| Pass | Goal | Method | Cost |
+|---|---|---|---|
+| Screen | Find sensitive layers | Rank existing GPTQ or Hessian-weighted errors. | Reuse existing results. |
+| Rank | Pick N layers within a depth range | Measure ΔKL on individual splices. | One scoring pass per variant. |
 
-#### 1.2.2 Vary depth
+**The two rankings need not agree.** Weight error is local to the input space;
+ΔKL measures the output distribution. Depth amplification, actual router activation
+and alignment with downstream Jacobian directions intervene.
 
-Derive eligible trunk layers from weight keys and `ignore_layers`. Use the full-coverage
-quantized `anchor` for the comparison. BF16 is the distribution reference, not the
-ablation anchor. Fix experts, module types, format, calibration data, seed and inference settings.
+- A proxy can prioritize sensitive regions, including trends correlated with depth.
+- A proxy cannot reliably order layers within a narrow depth range. Never convert
+  the absolute weight error into a KL budget.
 
-- `linear_scan` creates `<anchor>_skip_l<N>` for each selected `layer_id`. Only the
-  selected group's Linear modules in layer N stay in BF16. Verify the layer sets
-  differ by exactly N. A negative `candidate - anchor` means less error.
-- Test whole-expert-layer promotion separately from Linear exclusions. Count layers,
-  not projections. Stay within §2.2 and try a different intervention when the budget runs out.
-- Protected layers do not enter the scan or its budget. HY4 protects layer 0;
-  Qwen allows it in the scan.
+#### 1.2.2 Skip selected `layer_id` values (depth)
 
-#### 1.2.3 Vary projection type
+To promote the routed experts of layer N from 4 to 8 bits, screen by the weight-error
+profile, then **measure ΔKL** for the individual splice where supported (see below).
 
-`layer_type` means a module category, not the model's `layer_types` array. Use actual
-matches to distinguish attention projections, MLP gate/up, down and shared experts.
+Skipping layers costs performance. Set the budget using §2.2:
 
-- **Add one group:** start from `moe_control`, keeping trunk Linear modules in BF16
-  and experts at target precision. Enable one Linear group. A positive
-  `one group enabled - moe_control` means the group adds error.
-- **Exclude one group:** remove a category from `anchor`, e.g. `skip_modules: [o_proj]`.
-  A negative difference means the exclusion helps. Use this method for dense models.
+- Do not fall back to BF16 for MoE. For an eligible packed expert recipe, promote
+  whole layers to MXFP8. **At most 10% of the eligible trunk expert layers may
+  fall back.** Once the budget is exhausted, return to §1.2.4 instead of adding layers.
+- Layer 0 and the vision tower are already BF16. They do not count against the budget.
+- MTP follows the trunk format. Do not leave a corresponding draft layer in a
+  different format when changing a trunk layer.
+- In a `linear_gate` / `o_proj`-only Linear recipe, neither projection may fall back (§2.2).
 
-Use `enabled: false` only for groups without routed experts. Split same-named projections
-into distinct `targets` before comparing them.
+#### 1.2.3 Skip selected Linear `layer_type` values (module)
 
-1. Keep the MoE algorithm, `alpha_list`, formats and covered layers identical.
-2. Measure prefill, decode, throughput and peak memory at fixed hardware, input/output
-   lengths, concurrency and warmup. Prefer lower-cost exclusions.
-3. Report both primary metrics. A group can change high-entropy top-1 choices with
-   little effect on forward KL. Resolve disagreements on the affected downstream task.
+This is independent of depth. Compare `linear_gate`, `o_proj`, `q_a_proj`, `q_b_proj`,
+`kv_a_proj_with_mqa` and shared experts where present. Latent MoE also has
+`routed_expert_up_proj` and `routed_expert_down_proj`.
 
-If excluding all `o_proj` modules helps, test just the suspect layers with precise
-`ignore_layers` rules in a full YAML. `layers` selects layers to quantize; it cannot
-express a projection exclusion confined to a few layers.
+**Enable one group at a time.** The control keeps all trunk Linear modules in BF16
+and quantizes MoE with the target recipe. Each variant quantizes just one Linear
+group and keeps the rest in BF16. Its ΔKL relative to the control is attributable
+to that group.
 
-#### 1.2.4 Separate weight and activation error
-
-For compatible MXFP8 Linear emulation, use the same weights and `--linear-backend emulation`:
-
-| Control | How to run | Verify |
-|---|---|---|
-| Weight only (W8A16) | No activation probe | The actual kernel leaves Linear inputs in BF16. |
-| Weight and activation (W8A8) | `score.sh` suffix `@act` or `--linear-act-probe` | Linear inputs also undergo QDQ. |
-
-For a still-BF16 pair of `routed_expert_up_proj` and `routed_expert_down_proj`, use
-`@re_w` for weights only and `@re_wa` for both. Keep the checkpoint and projections
-fixed. Subtract the three scores per sample:
-
-```
-Weight sensitivity     = fkl(w)  - fkl(original)
-Activation sensitivity = fkl(wa) - fkl(w)
+```bash
+# Enable one Linear group per variant.
+python3 tools/autoquant/quant/genconfig.py --spec "$RUN_DIR/lin_sens.yaml" --list
 ```
 
-- Do not mix W8A16 and W8A8 results in a ranking. State the protocol and use the
-  intended deployment settings for official KL and downstream runs.
-- Activation memory grows with tokens per forward pass. Reduce `max_num_batched_tokens`
-  for `@act`, not `max_model_len`, which changes the context being measured.
+Three pitfalls:
 
-#### 1.2.5 Choose an intervention
+1. **The control and variant must have identical MoE recipes.** Comparing GPTQ
+   with and without `alpha_list` changes two variables. Check both expert groups
+   with `--list` before interpreting the difference.
+2. **Use the performance order in §2.2, not just absolute ΔKL.** Start with the
+   least expensive projection to keep at higher precision. A small ΔKL is not
+   a reason to drop an expensive `linear_gate` projection.
+3. **The two metrics can rank groups in opposite orders. Report both.** A group
+   can change the top-1 choice at high-entropy positions while barely moving `fkl`.
+   For classification, the flip may matter more. When they disagree, use the
+   measure that tracks the affected benchmark under the same settings.
 
-- **Activation-sensitive** (large `wa - w` or `@act` increase): compare scale
-  granularity at fixed weights. Check `activation_scale` on every rank and the
-  calibration coverage of groups with static input scales.
-- **Weight-sensitive** (large `w - original`): compare RTN and GPTQ at fixed format.
-  Vary damping and compensation separately. Compare supported `alpha_list` values
-  against a no-search control.
+#### 1.2.4 Separate weight sensitivity from activation sensitivity
 
-Also consider changes to format, `config_groups` or calibration mix. Validate each
-new recipe under the same protocol.
+ΔKL tells you there is a loss, not where it comes from. The remedies differ.
+Separate the two effects before skipping more layers. For MXFP8 Linear emulation,
+fix `--linear-backend emulation` and compare:
 
-#### Test combinations directly
+| Measurement | How to run | What changes |
+|---|---|---|
+| Weights only (W8A16) | `score` without activation rounding | Weight QDQ; Linear activations remain BF16. |
+| Weights and activations (W8A8) | Append `@act` in `score.sh` or use `--linear-act-probe`. | Linear activations also undergo QDQ. |
 
-Single-layer gains are not additive. Screen out unhelpful regions, then measure
-contiguous blocks and equally sized scattered sets with `judger/score.sh`.
-Do not assume a particular depth or grouping will transfer to a new base model.
+```text
+Weight sensitivity     = fkl(weight only) - fkl(control)
+Activation sensitivity = fkl(@act)        - fkl(weight only)
+```
 
-#### 1.2.6 Sensitivity report format
+For the still-BF16 routed projection pair, use `@re_w` (weights only) and `@re_wa`
+(weights and activations). Take the same differences.
 
-Per-layer, block and projection reports use the same structure. Example without data rows:
+**Two requirements:**
+
+- **Do not mix scoring settings.** Activation rounding can mask a weight difference,
+  or vice versa. For W8A8 deployment, use W8A8 to explain downstream losses and
+  W8A16 only to isolate the weight contribution. State which one you measured.
+- Peak activation memory scales with tokens per forward pass. For `@act`, reduce
+  `max_num_batched_tokens`, **not `max_model_len`**. Changing the latter invalidates
+  the comparison.
+
+#### 1.2.5 Choose the remedy by error source
+
+**Activation-sensitive** (large `@act - weight only`):
+
+| Remedy | How to test | Interpretation |
+|---|---|---|
+| Change the outer activation scale from per-tensor to per-token | Compare `--moe-backend emulation` and `emulation_pertoken` on a supported checkpoint. | The difference measures the effect of granularity. |
+| Reduce the activation batch | Lower `max_num_batched_tokens`. | This controls peak memory, not the quantization recipe. |
+
+**Weight-sensitive** (large `weight only - control`):
+
+| Remedy | How to test | Scope |
+|---|---|---|
+| Search block scales | Compare the same recipe with and without `alpha_list`. | Only formats with adjustable block scales (§1.1). |
+
+> These are examples, not an exhaustive list. The goal is to reduce the larger
+> contribution in §1.2.4. Changing formats, regrouping `config_groups` or adjusting
+> the calibration mix may also help. Verify the new recipe under the same protocol.
+
+#### Do not add single-layer ΔKL values to predict combinations
+
+Gains are not additive. A combination can exceed the sum of its members or even
+change sign. Small blocks do not predict a larger block. Use a single-layer scan
+to **rule out** regions, not to extrapolate a combination.
+
+> Screen first, then **measure contiguous blocks directly** in the candidate
+> regions with `judger/score.sh`. Check every conclusion on the current base model.
+> Do not assume that deeper layers or contiguous blocks are always better.
+
+#### 1.2.6 Common sensitivity data format
+
+One JSON file contains a set of tables. Each table supplies its own columns and rows.
+Example layout, with measured rows omitted:
 
 ```json
 {
-  "title": "Sensitivity vs anchor: per_layer",
+  "title": "Per-layer scan",
   "note": "Candidate minus anchor; negative means lower error. t is paired.",
   "tables": [
     {
-      "name": "source",
+      "name": "physics",
       "columns": ["layer", "n", "Δfkl", "Δent_w_top1_flip"],
       "rows": [],
       "bar": {"x": "layer", "y": "Δfkl", "good": "low"}
@@ -301,45 +330,48 @@ Per-layer, block and projection reports use the same structure. Example without 
 }
 ```
 
-- Each source has a table with `name`, `columns` and `rows`. Cells can be strings,
-  numbers, `null` or `{"val": x, "t": t}`. Never replace an undefined t statistic with 0.
-- Optional `bar` keys select the x and y columns. `good: "low"` means lower is better.
-- Pair the same `(source, id)` values within one group. Keep `reference_id`, `layer_group`,
-  `diagnostic_only` and `ablation_axis` with the results.
+- `tables[]` can contain multiple tables. Each has `name`, `columns` and `rows`.
+- A cell is a number, a string, `null` or `{"val": x, "t": t}`. A missing t statistic
+  is not zero.
+- The optional `bar` selects columns with `x` and `y`. `good: "low"` means lower is better.
 
-After scoring the §2.2 `dense` example and its anchor (§4), run:
+Generate the tables with the paired report:
 
 ```bash
-J=tools/autoquant/judger
-python3 "$J/report.py" --kl-dir "$RUN_DIR/kl" --baseline anchor --per-source \
-  --layers-of "$RUN_DIR/configs" --group dense --json-out "$RUN_DIR/kl/pairs.json"
-python3 "$J/gen_sensitivity.py" --kl-dir "$RUN_DIR/kl" --base-kl "$RUN_DIR/kl/kl_anchor.json" \
-  --layers-of "$RUN_DIR/configs" --group dense --out "$RUN_DIR/sensitivity"
+python3 tools/autoquant/judger/report.py --kl-dir "$RUN_DIR/kl" --baseline "$anchor" \
+  --layers-of "$RUN_DIR/configs" --group "$group" --per-source \
+  --sensitivity-dir "$RUN_DIR/kl"
 ```
 
-The tool writes `sens_per_layer.json`, `sens_variants.json` and `sens_block4.json`
-when data is available. The last file covers arbitrary layer sets, not just four-layer
-blocks. `--layers-of` resolves actual layer IDs. Also check target counts for projection
-changes. Report probes separately with `--ablation`. Imported Markdown is for display only.
+The command writes `sens_per_layer.json`, `sens_block4.json` and `sens_variants.json`
+when the corresponding data exists. To import existing Linear tables, use
+`--sensitivity-md FILE --sensitivity-dir DIR`. The resulting `sens_linear_ablation.json`
+is for display only.
 
-#### Tools and paired comparisons
+#### Tools
 
-Use `quant/genconfig.py` for group ablations, `quant/splice.py` for whole-layer swaps,
-`judger/score.sh` for serial runs and `judger/report.py --baseline` for paired differences.
+| Tool | Purpose |
+|---|---|
+| `tools/autoquant/quant/splice.py` | Splice selected trunk expert layers from two quantized checkpoints using hard links. |
+| `tools/autoquant/judger/score.sh` | Score variants serially. Use `@act`, `@re_w` and `@re_wa` for separate controls. |
+| `tools/autoquant/judger/report.py` | Report absolute scores or paired ΔKL and t statistics with `--baseline`. |
+| `tools/autoquant/quant/genconfig.py` | Enable one Linear group per variant for `layer_type` ablations. |
 
-For sample differences `d`, the paired statistic is `t = mean(d) / (stdev(d) / sqrt(n))`
-with `n - 1` degrees of freedom. Pairing controls for variation between examples.
-There is no multiple-comparison correction. KL, JSD and both flip metrics are correlated;
-agreement does not count as four independent observations. Check `improved`, `worsened`
-and `n` for each source.
+`report.py` uses a **paired t statistic**. Subtract the scores for each matched sample:
+`t = mean(d) / (stdev(d) / sqrt(n))`, with `n - 1` degrees of freedom.
+Pairing removes between-sample variation from the comparison.
 
-#### Splice compatible expert shards
+Two cautions: testing many metrics and datasets does not correct for multiple
+comparisons. `fkl`, `jsd`, top-1 flips and entropy-weighted flips are highly correlated.
+Four metrics moving together are not four independent observations. Check how often
+the **per-sample differences agree in direction**.
 
-To test a different expert format without requantizing, export a base and a donor.
-`splice.py` supports whole trunk layers from a compatible packed expert checkpoint
-to MXFP8. Pass `--run-dir` to check both manifests' `ckpt_id` and `inputs.model_id`.
-Verify that the other groups agree. Selected shards must not include other layers,
-attention, normalization or shared expert tensors.
+#### Splice layers without requantizing
+
+If only the routed expert format changes in a few layers, first quantize a base
+and a compatible MXFP8 donor. Then replace whole shards. Check that the selected
+shards contain only those experts, not attention, normalization, shared experts or
+unselected layers. The two manifests must refer to the same source model.
 
 ```bash
 python3 tools/autoquant/quant/splice.py --run-dir "$RUN_DIR" --mode trunk \
@@ -347,665 +379,607 @@ python3 tools/autoquant/quant/splice.py --run-dir "$RUN_DIR" --mode trunk \
   --layers "$layers" --max-fallback-layers "$budget" --out "$SAVE_ROOT/$v/out" --hardlink
 ```
 
-- Use `--hardlink` on one filesystem and never edit shared weights. Use `--copy` across filesystems.
-- Verify `quantization_config` and each group's `format`. Nested quantization metadata
-  in `text_config` must match the top-level metadata.
-- Export a shortlisted recipe under a fresh name. Repeat scoring and evaluation on that
-  export before recommending it.
+- Prefer `--hardlink` on the same filesystem. Do not modify shared weights. Use `--copy`
+  across filesystems.
+- Rebuild the index from the selected shards. Packed weights and MXFP8 weights use
+  different tensor names and scale fields.
+- Verify all three metadata locations: top-level `format` for mixed precision, each
+  group's `format` and `text_config.quantization_config` when present. The nested
+  configuration must match the top-level `quantization_config`. `splice.py` rebuilds them.
+- **Build the control through the same splice path.** Otherwise differences in inherited
+  groups or ignore lists can contaminate the comparison. Do not substitute scores
+  from the unspliced donor.
+
+---
 
 ## 2. Write YAML
 
-### 2.1 Select a template
+### 2.1 Existing templates (choose one before editing)
 
-Read `config.json`, `text_config` and the weight index. Identify dense or MoE layers,
-vision components and draft modules from actual keys. Prefer the user's template but
-always preflight it. For multi-node Ray or offline Smooth, follow the native template
-and [tools/run.py](../../tools/run.py). Do not silently change precision or drop an algorithm.
+Start from a complete PTQ YAML in `configs/`. Use a copy, not the repository file.
 
-| Model | Starting point | Details |
-|---|---|---|
-| Qwen | `dense` or `attention` and `routed` | [Qwen](#qwen) |
-| GLM | Dynamic FP8 for dense models; exclude flat draft layers for MoE | [GLM](#glm) |
-| HY4 Flash | `linear_mxfp8`, `moe_fp8` and optional draft groups | [Flash template](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml) |
-| HY V4 VL text only | Separate group with user approval; two data-free RTN groups | [Template](../../configs/Hy4/ptq/mixed/Hy4_autoquant_fp8.yaml) and [runtime options](../../tools/autoquant/README.md#hy-v4-vl-text-only) |
+| Template | Trunk Linear | Routed experts | Draft |
+|---|---|---|---|
+| [HY4 Flash](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml) | MXFP8 | Block FP8 | MTP follows the trunk formats; DFly uses FP8. |
 
-For one candidate, copy the full PTQ YAML from `configs/`. Set `TEMPLATE` to the
-selected file and `v` to a fresh variant name. Run the examples from the repository
-root in one Bash session.
-
-```bash
-AQ=tools/autoquant
-mkdir -p "$RUN_DIR/configs"
-cfg="$RUN_DIR/configs/$v.yaml"
-test ! -e "$cfg" && cp "$TEMPLATE" "$cfg"
-```
-
-Stop if the destination already exists. Edit only the copy. Set `model.model_path`,
-`global.save_path=<SAVE_ROOT>/<v>` and, when needed, `dataset` and `compression.calibrate`.
-For `mixed`, set algorithms and parameters in `compression.quantization.config_groups.<group>`.
-Use `genconfig.py --template` to fill paths without a batch spec.
-
-#### Qwen
-
-- Qwen2/3 Dense defaults to [INT4 group GPTQ](../../configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml).
-  `dense` covers attention q/k/v/o and MLP gate/up/down. Layer 0 is eligible.
-  GPTQ requires H only. Switching this group to RTN removes the need for calibration.
-- For [Qwen2/3 MoE](../../configs/qwen3/ptq/mixed/), change `attention` to `algorithm: rtn`
-  while holding `routed` fixed. The default expert format needs peaks even with RTN.
-  In a batch, use `groups: {attention: {algorithm: rtn}}` and scan `group: attention`.
-- Qwen3.5 defaults to a data-free `int8_channel` template. Check other vision architectures
-  for compatibility. Do not reuse another model's image processor.
-
-#### GLM
-
-- Dense text models default to [native dynamic FP8](../../configs/glm4/fp8_dynamic/glm4_6-fp8_dynamic.yaml).
-  Check fused `gate_up_proj`, the manifest's `fp8_targets` and exported `weight_scale`
-  tensors. Runtime fusion changes module counts.
-- For GLM-4 MoE and GLM-5 DSA, the [adapter](../../tools/autoquant/quant/adapters/glm.py)
-  selects a [mixed template](../../configs/glm5/ptq/mixed/). `fp8_dense` covers attention,
-  dense MLP and shared experts. Change only the routed group shown by `--list` for an
-  expert comparison. Expert-only templates have no Linear group to scan.
-- If sparse MLA does not support batch invariance, unset `VLLM_BATCH_INVARIANT` before
-  starting the group. Keep calibration, baseline and candidates consistent. Apply
-  `--linear-backend triton` to both candidate KL and downstream runs if selected.
-
-#### HY4 Flash
-
-Copy the [Flash template](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml)
-to `RUN_DIR/configs/anchor.yaml`. Set paths and resources. Save a second copy as
-`linear_rtn.yaml`, update its save directory and change only `linear_mxfp8.algorithm`
-to `rtn`. Both files work with `run_ptq.py -c`. A template is not an accuracy guarantee.
-
-Run `python3 tools/autoquant/check_runtime.py --model "$MODEL"` before loading weights.
-Check both `registered` and `parsed_config`: registration alone does not prove the
-runtime can parse `model_type`. For unsupported configs, request compatible weights or
-a trusted plugin. Do not rename the architecture.
-
-Verify image placeholders and expanded length. The default trunk uses GPTQ and needs
-H; draft groups use RTN. Check architecture support, SwiGLU limits and actual kernels
-and `activation_scale` on each rank in `execution.workers`. A BF16 self-check cannot
-verify candidate activation precision. Do not compare unlike kernels or infer full-model
-quality from reduced-depth runs with high tail mass.
-
-#### HY V4 VL text only
-
-Use the [text-only template](../../configs/Hy4/ptq/mixed/Hy4_autoquant_fp8.yaml) in a
-separate group only for `HYV4VLForConditionalGeneration` and with user approval.
-Upstream vLLM 0.35.0 registers this architecture; 0.24.0 does not. Never rename Flash.
-
-1. Follow the [preflight instructions](../../tools/autoquant/README.md#hy-v4-vl-text-only).
-   Run `check_runtime.py --model "$MODEL" --hy4-text-only`. Select `hy_v4_vl` in memory.
-   Check outer and inner types, routing, depth, DSA and clamp settings without editing
-   the source. Compare BF16 outputs from both implementations on identical tokens.
-   A self-check is not a cross-implementation comparison.
-2. Quantize the trunk only. Both groups use RTN and the experts search block scales.
-   No calibration data is required. Keep layer 0, vision, output heads, routers, MTP
-   and DFly at original precision. Exclude drafts in custom templates. Do not supply
-   images, extra HF overrides or MTP. For GPTQ, supply `dataset`, set
-   `language_model_only: true` and `hf_overrides: {model_type: hy_v4_vl}` in
-   `compression.calibrate.args`, then recheck memory and collection coverage.
-3. Unset `VLLM_BATCH_INVARIANT` and use `FLASHMLA_SPARSE`. Match TP and the BF16
-   expert offload budget (`cpu_offload_gb` / `--bf16-expert-offload-gb`) between
-   calibration and evaluation. This is host GiB **per GPU**. Allow for pinned memory,
-   allocator rounding and loading.
-4. Use `--hy4-text-only` and the same BF16 offload budget for both
-   [KL and downstream runs](../../tools/autoquant/judger/README.md#hy-v4-vl-bf16-and-quantized-passes).
-   Packed candidates do not offload. Inspect `hy4_text.swiglu_limit`, `hy4_text.sink_layers`
-   and `activation_scale` per rank. Report emulation quality, throughput and deployment
-   checks separately. Vision, speculative decoding and long context need their own tests.
+- **Derived templates:** use the selected template as the anchor for its variants.
+- **Long context:** derive from the same template. Change only `max_seq_length` / `ctx`,
+  `mode` and collection limits. Decide from sensitivity and long-context losses (§3.1).
+- The template fixes the **precision combination**. Search algorithms as in §1.1.
+  Generate changes with `genconfig.py`. Do not edit the source template.
 
 ### 2.2 Generate variant YAMLs
 
-A batch spec contains `base`, `variants` and optional `linear_scan`. Resolve model,
-data and save paths relative to `spec.yaml`. Template paths can also be relative to the
-repository root. CLI overrides `--model`, `--data`, `--save-root` and `--template` take precedence.
+**Mixed-precision allocation rules. Apply these before writing the spec.**
 
-**HY4 Flash precision rules** apply to this template, not to Qwen or GLM:
+1. **Do not quantize the vision tower.** Keep `visual.*` and `vit.*` in BF16 via `ignore_layers`.
+2. **Do not quantize layer 0.** Keep its Linear and other non-expert modules in BF16.
+   Exclude it with `(?!0\.)` in `targets`.
+3. **MTP follows the trunk.** Use the same Linear and MoE formats in `mtp_layers`,
+   but always use `rtn`. Do not run Hessian collection or GPTQ on the draft.
+4. **Use RTN for DFly**, with `fp8_block` (128×128) or `mxfp8` as specified by the
+   template. Keep the matching draft groups when the checkpoint contains draft weights.
+5. **For a two-projection Linear recipe, quantize only `linear_gate` and `o_proj`.**
+   Do not remove either from that template or revert it to BF16.
+6. **Order Linear exclusions by their performance cost on the deployment device.**
+   Start with the smallest impact. Check the cost of the combination directly.
+7. **Never revert routed experts to BF16.** Try algorithm, calibration and supported
+   scale changes first. Only if those fail, promote selected packed expert layers
+   from 4 to 8 bits. **Fallback is limited to 10% of eligible trunk expert layers,
+   rounded down.** Do not choose from the weight-error profile alone. Measure ΔKL.
 
-1. Keep `visual.*` and `vit.*` in BF16 via `ignore_layers`.
-2. Keep layer 0 in BF16. Use `(?!0\.)` in the target patterns.
-3. Use the trunk formats for `mtp_layers` Linear and MoE, but always use `rtn`.
-   Do not collect draft Hessians.
-4. Use RTN for DFly. Keep only draft groups present in the checkpoint. The text-only
-   path excludes all drafts.
-5. `linear_mxfp8` covers matching `linear_gate`, `o_proj`, `q_b_proj` and shared experts.
-   Leave routers and output heads unchanged. `moe_fp8` uses 128×128 FP8 blocks with
-   dynamic input scales.
-6. Measure the performance cost on the deployment device. Exclude lower-cost projections first.
-7. Do not revert MoE to BF16. Try algorithm, calibration and block-scale changes first.
-   Do not set `fallback_layers` for the default FP8 expert group. In a custom template,
-   MXFP8 expert replacements are capped at `floor(eligible trunk expert layers * 0.10)`.
-   Exclude drafts, projections and individual experts from the denominator. Use
-   `autoquant.max_fallback_layers` or `autoquant.max_fallback_ratio` to tighten the cap.
-
-For other templates supporting whole-layer promotion, round the ratio down over eligible
-trunk expert layers. Apply the smallest limit. Set `fallback_format` and
-`max_fallback_layers` or `max_fallback_ratio` in `base`. Select actual layers from one
-supported packed group in `variants.<v>.fallback_layers`. Skip this for dense models.
-
-**Routing checks:**
-
-- `targets` matches checkpoint names. `calibrate.args.modules` matches runtime hooks.
-  Check fused `qkv_proj` and `gate_up_proj`, split projections and the `language_model.` prefix.
-- `Router` chooses the first match. Put narrow groups first.
-- `genconfig.py` checks the real checkpoint index and fails on zero hits. Use
-  `enabled: false` only for Linear-only groups. `skip_modules` matches leaf names.
-
-**HY4 Flash batch.** Prepare calibration data (§3.1). Save this optional batch spec
-as `RUN_DIR/spec.yaml`, not as a PTQ YAML. `moe_control` disables trunk Linear only;
-`no_o` requires `o_proj` matches. Set paths and parallelism for the current machine.
-
-```yaml
-base:
-  template: configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml
-  dataset: {data_path: calibration/ptq_data.jsonl, max_seq_length: 16384, num_samples: 0}
-  calibrate: {tp_size: 8, max_num_seqs: 2}
-  num_workers: 8
-variants:
-  anchor: {}
-  linear_rtn:
-    groups: {linear_mxfp8: {algorithm: rtn}}
-  moe_control:
-    groups: {linear_mxfp8: {enabled: false}}
-  no_o:
-    groups: {linear_mxfp8: {skip_modules: [o_proj]}}
-  expert_grid:
-    groups: {moe_fp8: {alpha_list: [0.95, 1.0, 1.05]}}
-linear_scan: {anchor: anchor, group: linear_mxfp8, layers: all}
-```
+Use the generator. Writing target patterns from scratch makes it easy to miss modules.
+The spec declares the base template, model, calibration input and variants. Inspect
+the matches with `--list`, then generate only the selected variants.
 
 ```bash
-AQ=tools/autoquant
-gen=(python3 "$AQ/quant/genconfig.py" --spec "$RUN_DIR/spec.yaml" --model "$MODEL" \
-     --save-root "$SAVE_ROOT")
-"${gen[@]}" --list
-"${gen[@]}" --only anchor linear_rtn
+python3 tools/autoquant/quant/genconfig.py --spec "$RUN_DIR/spec.yaml" --model "$MODEL" --list
+python3 tools/autoquant/quant/genconfig.py --spec "$RUN_DIR/spec.yaml" --model "$MODEL" \
+  --save-root "$SAVE_ROOT" --only "$v"
 ```
 
-Run only the selected variants within budget. `anchor` to `no_o` removes a projection;
-`moe_control` to `anchor` adds all selected Linear modules. Interpret the signs accordingly.
-Use `--layers-of "$RUN_DIR/configs" --group linear_mxfp8` to inspect actual layer changes.
-`expert_grid` varies only expert block scales. Test Linear exponent search separately.
-Re-export combinations and measure both quality and performance. Compare `fkl` and
-`ent_w_top1_flip` by source before benchmarking finalists.
+Key details:
 
-**Qwen3 Dense batch.** Use a separate group and the
-[Qwen3 Dense template](../../configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml).
-Adapt layers 1 and 3 and `o_proj` to actual matches. Use `linear_scan` for `layer_id`,
-`no_o` for `layer_type` and `pair` for the combined exclusion.
+- Match `targets` against checkpoint module names and `calibrate.args.modules`
+  against runtime hook names. Check whether experts use fused `gate_up_proj`
+  and `down_proj` or separate `gate_proj`, `up_proj` and `down_proj` tensors.
+- **Group order determines routing.** `Router` takes the first matching group.
+  Put any narrow MXFP8 replacement before the general expert group.
+- **Verify the counts.** `genconfig.py` checks every group against the real
+  checkpoint index. Zero matches cause a nonzero exit. Use the template's group
+  names and targets rather than guessing projection aliases.
+- For a checkpoint with embedded draft weights, keep the draft format consistent
+  with the saved metadata. A BF16 tensor must not be interpreted as FP8.
+
+Configuration example (excerpt from the Flash template; retain its other groups,
+`targets` and `ignore_layers`):
 
 ```yaml
-base:
-  template: configs/qwen3/ptq/mixed/qwen3_int4_gptq.yaml
-  dataset: {data_path: calibration/ptq_data.jsonl, max_seq_length: 2048, num_samples: 0}
-variants:
-  anchor: {}
-  no_o:
-    groups: {dense: {skip_modules: [o_proj]}}
-  pair:
-    groups: {dense: {skip_layers: [1, 3]}}
-linear_scan: {anchor: anchor, group: dense, layers: [1, 3]}
+compression:
+  quantization:
+    name: mixed
+    save_name: compressed-tensors
+    algorithm: gptq
+    config_groups:
+      linear_mxfp8:
+        format: mxfp8
+        algorithm: gptq
+        targets:
+          - 're:model\.layers\.(?!0\.)\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$'
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj)$'
+      moe_fp8:
+        format: fp8_block
+        block_size: [128, 128]
+        algorithm: gptq
+        targets:
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)$'
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$'
 ```
 
-```bash
-gen=(python3 tools/autoquant/quant/genconfig.py --spec "$RUN_DIR/spec.yaml" --model "$MODEL" \
-     --save-root "$SAVE_ROOT")
-"${gen[@]}" --list
-"${gen[@]}" --only anchor anchor_skip_l1 anchor_skip_l3 no_o
-# Generate the pair only after testing each layer.
-# "${gen[@]}" --only pair
-```
+**Do not add `alpha_list` to the MXFP8 group.** Its E8M0 block scales are powers of
+two. Search adjustable block scales instead.
 
-`--list` validates without writing. `--only` limits YAML generation; it does not run
-quantization. Variants inherit `base` independently. `linear_scan` requires an anchor
-without existing `skip_layers`. Test individual layers before combinations.
+---
 
 ## 3. Run quantization
 
 ### 3.1 Calibration data
 
-Use approved training data, SFT examples, rollouts or local conversations. Code-only
-rollouts may miss activation ranges for other topics. Choose source quotas by workload.
-Do not add images to text-only tasks.
+The calibration distribution determines where quantization error shows up.
+Using only agent or code rollouts can hurt physics and science first: code may
+never exercise the activation ranges those tasks need.
 
-For broad multimodal coverage, set minimum quotas for each required family. Uniform
-sampling can let a large code source crowd out science and vision.
+Cover at least the following families in each calibration mix. **Set a minimum
+quota for every family.** Uniform random sampling can let code crowd out science
+and image-text examples.
 
-| Family | Examples | Coverage |
+| Family | Calibration sources | Why include it |
 |---|---|---|
-| Code agents | Code, tool calls, long chats | Tool use and long context |
-| STEM agents | Reasoning and proofs | Multi-step reasoning |
-| Science | Physics and chemistry | Subject coverage |
-| Math | Training problems and derivations | Computation and symbols |
-| Logic | Constraints and deductions | Conditional reasoning |
-| Knowledge | QA and retrieval | Non-code text |
-| Vision | Images, OCR and charts | Real images when required |
+| Code agents | Code and tool-use rollouts | Tool use and long context |
+| STEM agents | Reasoning and proof traces | Multi-step reasoning |
+| Science | Physics and chemistry | Detect missing science coverage early. |
+| Mathematics | Mathematical reasoning | Calculation and symbolic work |
+| Logic | Logic and constraint problems | Conditional reasoning |
+| Knowledge and open QA | Questions and answers | Open-domain text |
+| Image-text | Visual questions with local images | Vision tower activation ranges |
 
-For a broad mix, check for underrepresented topics if one source exceeds 20%. This
-is a review cue, not a hard cap. Report input rows, prepared rows, token counts and
-image rows by `source`. A row fraction is not a token fraction.
-
-#### Source quotas
-
-Render each source separately with `prepare.py`. Suppose `main.jsonl` contains math
-and general text and `extra.jsonl` contains image-text examples. Save this as
-`RUN_DIR/calibration/mix.yaml`. Resolve `src` relative to that file.
-
-```yaml
-seed: 0
-picks:
-  - {name: reasoning, src: main.jsonl, n: 8, where: {source: 'math*'}}
-  - {name: visual, src: extra.jsonl, n: 4, where: {images: true}}
-  - {name: general, src: main.jsonl, n: 8}
-```
+Render the sources and mix by quota. Fill gaps from the supplementary calibration
+data. Set the [source quotas](../../tools/autoquant/README.md#calibration-quotas)
+in `RUN_DIR/calibration/mix.yaml`.
 
 ```bash
+python3 tools/autoquant/quant/prepare.py --src "$CALIB" --hf "$MODEL" \
+  --ctx "$CTX" --mode "$MODE" --out "$RUN_DIR/calibration/main.jsonl"
 python3 tools/autoquant/quant/calib_data.py mix -c "$RUN_DIR/calibration/mix.yaml" \
   --out "$RUN_DIR/calibration/ptq_data.jsonl"
 ```
 
-Quotas count prepared rows. Sample in declaration order without reusing a row from
-the same file. `n: 0` takes all remaining matches. Interleave buckets to limit prefix
-bias when collection stops early. Substitute text sources for text-only workloads.
+- Supply image files locally with `--images-root`. Preserve entire image spans and
+  keep the image files next to `ptq_data.jsonl` in `images/`. Missing assets must
+  be fixed before calibration.
+- For long text use `chunked`. Image-text rows stay intact. Do not split an image span.
+- Do not confuse the image count limit (`max_images_per_prompt`) with the extra
+  token budget after expansion (`vision_budget`). Check both.
+- **The fraction of image rows is not the fraction of image tokens.** One long
+  rollout can produce many more chunks than one visual QA example. Increase the
+  image-text quota or render that source with `--mode whole` to keep one row per example.
+- **Verify the output.** `images/` must be nonempty and at least one row of
+  `ptq_data.jsonl` must have a nonempty `images` list. Otherwise the run did
+  not cover multimodal inputs.
+- **Before starting, print the counts by source and ability. Confirm that no
+  single source exceeds 20% of the total and every family above is covered.**
+  Count the prepared rows by `source` and check the original source labels if
+  the mixing spec renames buckets.
 
-#### Check data coverage before switching formats
+#### If a dataset regresses, check for missing calibration data before changing formats
 
-| Regression | Check | Action |
+| Regression | Likely gap | What to add |
 |---|---|---|
-| Vision | Too few image rows | Add complete rows and verify images, placeholders and expanded length. |
-| Science, logic or math | Missing reasoning traces | Add training examples from that domain. |
-| Long context | Short windows or unsuitable packing | Test larger `ctx` and a different mode. |
+| Vision | Too few chunks with images | Supplementary image-text rows, or `--mode whole` for that source |
+| Science, logic or math | Reasoning traces | Training examples from the corresponding family |
+| Long context | Short context or unsuitable mode | Increase `ctx` and try chunking. |
 
-Check topic counts before running. Fill gaps from `{extra_calib_path}` in the
-[task prompt](../../tools/autoquant/PROMPT.md), then rebuild the calibration data.
-After a regression, changing the mix or mode and collecting H again is valid.
-Use a new data path and variant name and check the new cache key.
+Check topic counts **before starting**. Fill missing families from `{extra_calib_path}`
+in the [task prompt](../../tools/autoquant/PROMPT.md), then generate `ptq_data.jsonl`.
+If scores fall after quantization, **return to the mix or mode and recollect H**.
+Use a fresh cache key. Changing the format is not the only option.
 
-#### Context and collection mode
+#### Context length and collection mode are search variables
 
-Choose `ctx` (`dataset.max_seq_length`) and `mode` together.
+Set `ctx` (= `dataset.max_seq_length`) and `mode` together. Both trade coverage
+against cost. **Choose based on the current model's sensitivity, not a fixed recipe.**
 
-- `whole` keeps one row per example. `chunked` splits long text evenly without joining
-  rows, covering the beginning, middle and end. `mixed` packs adjacent short texts
-  from one source and keeps the last partial pack.
-- Never pack, split or truncate image rows. Fix missing images and overlong inputs.
-- Longer contexts can increase cost per step. Screen formats and algorithms with
-  small `ctx` and `chunked` first. Test a larger window or `mixed` separately if
-  long-context validation regresses.
-- `max_tokens_per_module` and `rows_per_expert` favor earlier rows. Zero disables
-  the corresponding early stop but does not guarantee full expert coverage.
+- `mode` controls how much of a long sample contributes to H. `chunked` includes
+  the beginning, middle and end. `whole` keeps one row. With `keep-tail`, the
+  middle is lost. `mixed` combines adjacent short text rows from the same source.
+- Larger `ctx` means fewer but more expensive steps for a fixed token budget.
+  Use it to address a measured long-context regression. Search formats and
+  algorithms at a smaller `ctx` first.
+- `max_tokens_per_module` and `rows_per_expert` stop collection in arrival order,
+  favoring earlier rows. Set the corresponding limit to 0 to disable that stop.
+  Sampling rows and changing the set used to estimate H are different operations.
+- Start with small `ctx` and `chunked`. Try larger `ctx` or `mixed` separately if
+  long-context scores drop. Decide from the current KL and evaluation results.
 
-#### Prepare `ptq_data.jsonl`
+#### `tools/autoquant/quant/prepare.py`: source to `ptq_data.jsonl`
 
-`tools/autoquant/quant/prepare.py` writes `applied_message`, `images`, `id` and `source`.
-Image filenames refer to the adjacent `images/` directory.
+Render rollouts or conversations into rows with `applied_message` and `images`.
+Store images by content in the adjacent `images/` directory.
 
-- `--source`: `auto`, `text`, `sft` or `rollout`. Use `input` and `output` for rendered
-  rollouts. Render conversations with the checkpoint's chat template and any `tools`
-  and `reasoning_effort`.
-- `--limit` restricts the input prefix. `--num-samples` samples input rows with `--seed`.
-  Match `--max-length` (alias `--ctx`) to `dataset.max_seq_length`.
-- `--truncate` applies to long text in `whole` (default) or `mixed`. Overflow fails by
-  default. With explicit approval, `head` drops the end and `keep-tail` keeps roughly
-  half the token budget at each end, dropping the middle.
-- `--images-root` selects local images. For required multimodal calibration, verify
-  that `images/` and at least one row's `images` list are nonempty. Pass `--require-images`
-  during preflight and execution.
-- `max_images_per_prompt` limits images per row. `vision_budget` limits extra tokens
-  after expansion. `calib_data.py check -c "$cfg" --require-images` checks the placeholders
-  against the images and requires at least one image row.
+- **Source:** use `--source rollout` for rendered `input` and `output`, or `sft`
+  for conversations. Use the checkpoint's chat template with `tools` and
+  `reasoning_effort` when supplied.
+- **Sampling:** `--limit` reads the first N rows. `--num-samples` randomly selects
+  N rows with `--seed`. `--max-length` is an alias for `--ctx`.
+- **Mode:**
+  - `chunked`: split each long text into chunks that fit `ctx`.
+  - `whole`: keep one row per example. Use `--truncate` for overlong text.
+  - `mixed`: pack adjacent short texts, retain the final partial pack and leave
+    image rows intact.
+- **Truncation:** for `whole` or `mixed`, `head` discards the end and `keep-tail`
+  keeps tokens from both ends. Without an explicit truncation policy, overflow fails.
+- **Images:** `--images-root` points to the local image directory. Check placeholders
+  and expanded length with `calib_data.py check -c "$cfg" --require-images`.
 
-### 3.2 Calibrate and quantize on one host
+### 3.2 Calibration and quantization: TP 8, `mp`, one job per host
 
-For the single candidate in §2.1, set `cfg` to the edited full YAML and preflight it:
+For the eight-GPU Flash recipe, use one host for each calibration or scoring job.
+Use `tp_size: 8` and `distributed_executor_backend: mp`, not Ray.
 
-```bash
-ptq=(python3 tools/autoquant/quant/run_ptq.py -c "$cfg")
-# If images are required: ptq+=(--require-images)
-"${ptq[@]}" --dry-run
+```yaml
+compression:
+  calibrate:
+    tp_size: 8
+    distributed_executor_backend: mp
 ```
 
-Read `inputs.collector`, `collect_hessian` and `collect_moe_stats` in the dry-run output.
-
-- Native `PTQ` uses `need_dataset` to decide whether to calibrate inside the HF job.
-  Do not launch a separate vLLM collector.
-- For `mixed` GPTQ, `hessian_collect` produces `hessian_meta.json` and referenced shards.
-  Dense GPTQ needs H only.
-- Routed experts that require static input scales need `moe_expert_stats.json` even
-  with RTN. Collect peaks with H when both are needed. Use `calibrate` for peaks
-  alone. Skip collection when neither is required. Check draft statistics if `enable_mtp` is set.
-- Reuse only validated artifacts under the same `cache_dir`. Do not set statistics
-  directories manually. After changing the mix, length, filter or limits, verify
-  `inputs.data.sha256`, `inputs.calibrate` and the cache key.
-- Budget for weights, H, KV cache and temporary shards. Use `mp` for local vLLM.
-  Keep `tp_size` within authorized GPUs. `max_num_seqs` controls concurrency;
-  `num_workers` controls conversion processes. H is outside the KV budget. Do not
-  overlap full-capacity jobs on the same GPUs.
-- Set `dataset.num_samples` to 0 (all) or the prepared row count. Reading a prefix
-  defeats the quotas. For large inputs, tune `max_tokens_per_module`, `rows_per_expert`
-  and `row_stride`. `expert_quota` is the fraction of experts meeting their row budget,
-  not a source quota.
-- Text-only vLLM GPTQ requires at least 16 tokens per row. Check trunk filters and
-  `enable_mtp`. RTN-only drafts do not need their own H.
-- The cache at `SAVE_ROOT/.calibration/<key>` depends on model identity, actual data,
-  collector settings, runtime versions and determinism. Use `--resume` only with the
-  same config and inputs. Sharded conversion reuses completed shards; native HF PTQ restarts.
-
-**Stop here in preflight mode.** In search mode, verify the downstream BF16 baseline
-and self-check (§4.2) before running `"${ptq[@]}"`.
-
-After quantization, verify `out/config.json`, group coverage, shards and scale fields.
-Check `group_hits`, `quantized_tensors` when available, `fallback_layers` and
-`gptq_fallbacks`. Unexpected GPTQ-to-RTN fallback fails by default. Do not raise the
-limit to mask missing H.
-
-## 4. Score with QDQ emulation
-
-### 4.1 Build validation samples by topic
-
-Use independent development text, chats or fixed `input_ids` for the target capabilities.
-Keep calibration, KL validation, downstream validation and final holdout samples disjoint.
-Deduplicate by source, ID and normalized question. Repeat `build_val_set.py --input <source>=<file>`
-for each source. Fix `--seed`, `--per-source` and `--max-tokens`. Each `(source, id)`
-must be unique. Text KL does not establish vision quality.
-
-### 4.2 Scoring protocol
-
-Run `kl_score.py ref` and an independent `score --bf16` without candidate or ablation
-flags (§8). Distinguish:
-
-- `baseline/ref/ref.npz`: reference distributions.
-- `baseline/ref/self_check.json`: independent BF16 control.
-- `baseline/metrics.json`: downstream BF16 scores.
-- `report.py --baseline anchor`: quantized control for ablations.
-
-Packed weights, native kernel execution and activation rounding are separate claims.
-`kernels` records requests. Inspect the actual kernels, activation precision, scale
-policy and counts on every rank in `execution.workers`.
-
-- `--moe-backend emulation` uses static or block scales as the expert format requires.
-- `--moe-backend emulation_pertoken` uses a dynamic outer scale per token for gate/up
-  and per routed token/expert pair for down on supported formats. MXFP8 expert block
-  scales are unchanged. Rank protocols separately.
-- Use `--linear-backend emulation` for MXFP8 Linear. Add `--mxfp8-linear-qdq` when
-  activation rounding is required. Stop on failure. Do not substitute `auto` or
-  report emulation speed as native throughput.
-- For diagnostics, see the [QDQ guide](../../tools/autoquant/judger/emulation/README.md)
-  for `--moe-weight-only`, `--moe-ablate-proj`, `--moe-mxfp4-proj` and
-  `--routed-expert-mxfp8 w|wa`. Suffixes belong to `score.sh`, not checkpoint names.
-  Use unique `--name` values and separate directories. Vary only one factor per contrast.
-  Use `report.py --ablation --baseline ... --per-source` for same-weight probes.
-  Probes never qualify for a model card.
-- `score.sh` runs serially on one host. With `SKIP_DONE=1` (default), only skip
-  scores whose weights, reference, protocol, samples and statistics still match.
-
-For memory issues, first check your own remaining processes. Do not stop other jobs.
-Compare `Model loading took` with `Available KV cache memory`. Subtract weights
-and KV headroom from the budget to estimate activations and other overhead.
-Reducing `--gpu-memory-utilization` cannot remove fixed peaks. Reduce the chunked
-prefill budget (`max_num_batched_tokens`) without shortening `max_model_len`.
-
-When inference settings, k, validation samples or determinism change, start a new
-group and rebuild the reference, self-check and candidate runs. Summarize
-`<run_dir>/kl/kl_<variant>.json` with `report.py --baseline anchor --per-source`.
-
-For the Linear contrast in §1.2.4, read `checkpoints/<v>/out` twice and keep both
-arms in a diagnostic directory outside `kl/`. Reuse the TP, k and other settings from §8.
+The calibration stage dispatches as needed. GPTQ uses `hessian_collect` for H.
+If only activation maxima are needed, use the lighter `calibrate` path.
+**Calibrate once and reuse the results** across compatible variants.
 
 ```bash
-diag="$RUN_DIR/diagnostics/$v"
-RUN_DIR="$RUN_DIR" OUT="$diag" bash tools/autoquant/judger/score.sh "$v" "$v@act" -- \
-  --tp "$TP" --max-num-seqs 1 --k "$K" --linear-backend emulation
-python3 tools/autoquant/judger/report.py --kl-dir "$diag" --baseline "$v" --ablation --per-source
+# 1) Check the calibration inputs.
+cfg="$RUN_DIR/configs/$v.yaml"
+python3 tools/autoquant/quant/run_ptq.py -c "$cfg" --require-images --dry-run
+
+# 2) Collect once, or reuse matching statistics, then quantize.
+python3 tools/autoquant/quant/run_ptq.py -c "$cfg" --require-images
 ```
 
-### 4.3 Metrics
+- **Calibration artifacts are shared.** Check `cache_dir` in the manifest. Reuse H
+  and statistics only when the collection inputs match. When the mix or collection
+  settings change, **recollect H** rather than silently using the previous estimate.
+- The output is `out/` under the YAML's `global.save_path`.
+- Check free devices with `nvidia-smi`. Run separate jobs on separate hosts.
+  Competing jobs on one host can slow both down or exhaust memory.
+- **H is outside the `gpu_memory_utilization` budget.** For the Flash template:
+  - Set `enable_mtp: false`. Draft expert Hessians can concentrate on a single rank.
+    RTN draft groups do not need them.
+  - Leave room for KV cache. A layer of FP32 expert Hessians costs
+    `n_experts * d² * 4` bytes. Do not rely on utilization alone to make H fit.
+  - **`dataset.num_samples` must equal the number of prepared rows in
+    `dataset.data_path`, or be 0 to read all rows.** A prefix breaks the topic quotas.
+    Control sampling during preparation. Keep the total at or below 1,000 rows
+    where possible. For many rows or long contexts, adjust `max_tokens_per_module`,
+    `rows_per_expert` or `row_stride` first.
+- Check the export immediately: `out/config.json` exists, `config_groups` covers the
+  intended layers and the expected embedded draft tensors are present.
 
-#### Report fields
+---
 
-The scorer reports per-sample values, `mean` and `mean_<source>`. See the
-[metric definitions](../../tools/autoquant/judger/README.md#reading-the-scores)
-and `score_sample()` in [metrics.py](../../tools/autoquant/judger/metrics.py).
+## 4. QDQ emulation scoring
 
-| Field | Meaning |
+### 4.1 Draw validation samples from the baseline evaluation datasets
+
+Do not maintain an unrelated KL corpus. **Sample the datasets used by the baseline
+tasks.** Measure KL on the abilities the drop budget is supposed to protect.
+
+1. Identify the datasets and versions used by the baseline.
+2. Obtain the approved development cases and recorded trajectories for those datasets.
+3. Convert the local exports into the input format accepted by `kl_score.py --val`.
+
+```bash
+python3 tools/autoquant/judger/build_val_set.py --model "$MODEL" \
+  --input code="$CODE_ROWS" --input physics="$PHYSICS_ROWS" \
+  --per-source 16 --max-tokens 32768 --out "$RUN_DIR/val.jsonl"
+```
+
+With enough input, this selects 16 code trajectories and 16 physics examples
+(prompt and recorded response). Each is capped at `--max-tokens`. For a different
+benchmark, change the input sources and sample counts accordingly.
+
+### 4.2 How to score
+
+Set `K` to the top-k size. For the per-token comparison in §1.2.5, replace
+`kernels=()` with `kernels=(--moe-backend emulation_pertoken)` only on a
+supported expert checkpoint.
+
+```bash
+J=tools/autoquant/judger
+kernels=()
+opts=(--run-dir "$RUN_DIR" --val "$RUN_DIR/val.jsonl" --tp 8 --max-num-seqs 4 --k "$K")
+# Only for a new reference.
+python3 "$J/kl_score.py" ref --model "$MODEL" "${opts[@]}"
+python3 "$J/kl_score.py" score --bf16 --model "$MODEL" "${opts[@]}"
+# Score the candidate.
+python3 "$J/kl_score.py" score --name "$v" --model "$SAVE_ROOT/$v/out" \
+  "${opts[@]}" "${kernels[@]}"
+```
+
+- **Use deterministic execution.** Set the supported runtime flags before launching
+  each process. See the [reference setup](../../tools/autoquant/judger/README.md#fix-the-reference).
+- Cache the reference in `baseline/ref/ref.npz`. After a zero-error BF16 self-check,
+  **do not recompute it** for the same protocol.
+- `--moe-backend emulation_pertoken` uses a dynamic outer activation scale per token
+  on supported expert formats. Use the same option for compatible mixed checkpoints;
+  MXFP8 experts keep their block scales.
+- Run one TP 8 scoring job per host. Put parallel jobs on different hosts.
+- **If memory is still in use after a crash, check your own workers first.**
+  A TP worker can outlive the main process. Its command line may not contain
+  the model path. A host PID may not be visible inside the container.
+  Confirm ownership and stop only your own stalled workers before retrying.
+- Choose `--gpu-memory-utilization` for the device. Do not hard-code a value
+  from another machine.
+- **Distinguish weight memory from activation memory.** A small change in weight
+  size can coincide with a large activation peak under emulation. Lower utilization
+  does not shrink a fixed peak. Use `Model loading took` and `Available KV cache memory`
+  to estimate `budget - weights - KV headroom` for activations and overhead.
+  Reduce `max_num_batched_tokens`, **not `max_model_len`**.
+- **After changing any scoring parameter, rescore an existing result under the new
+  settings and compare it bit for bit.** Do not compare incompatible runs.
+- Results go to `<out>/kl_<variant>.json`. Use distinct `--name` values when several
+  variants point to the same model directory. Do not overwrite another result.
+- Summarize with `python3 tools/autoquant/judger/report.py --kl-dir "$RUN_DIR/kl" --baseline "$anchor" --per-source`.
+
+### 4.3 Scoring metrics
+
+#### All fields
+
+The scorer reports each sample and the averages `mean` and `mean_<source>`.
+See [metric definitions](../../tools/autoquant/judger/README.md#reading-the-scores).
+
+| Category | Field | Meaning |
+|---|---|---|
+| Divergence | `fkl` | Forward KL: penalizes probability mass lost by the candidate. **Primary.** |
+| | `rkl` | Reverse KL: sensitive to mass present in the candidate but not the reference. |
+| | `jsd` | Jensen-Shannon divergence, symmetric and bounded. |
+| | `fkl_stable` | Same input, different arithmetic. Diagnostic only. |
+| | `fkl_formula_err` | Absolute difference between the two FKL calculations. A large value suggests a numerical issue. |
+| Flips | `top1_flip` | Fraction of greedy tokens that differ from BF16. |
+| | `ent_w_top1_flip` | Flip rate weighted by reference entropy. **Primary.** |
+| | `ent_ref` | Mean reference entropy, which varies by topic. |
+| Likelihood | `nll` / `ppl` | Candidate NLL on the observed next token; `ppl = exp(mean nll)`. |
+| | `nll_cov` / `ppl_cov` | Use only positions where both top-k sets contain the target. |
+| | `nll_ref` / `ppl_ref` | Corresponding reference metrics. |
+| | `nll_ref_cov` / `ppl_ref_cov` | Reference metrics on jointly covered positions. |
+| | `coverage` | Fraction of targets in both top-k sets. |
+| | `target_in_topk` | Fraction of targets in the reference top-k. |
+| Metadata | `positions` | Number of tokens minus one; the first token has no prediction. |
+| | `ref_tail` / `cand_tail` | Average missing probability mass on each side. Large tails invalidate the approximation. |
+| | `id` / `source` | Sample identifier and source. |
+
+#### Use two metrics for selection
+
+| Primary metric | Why |
 |---|---|
-| `fkl` | Forward KL. Penalizes missing reference probability mass. **Primary.** |
-| `rkl` | Reverse KL. Sensitive to mass concentrated by the candidate. |
-| `jsd` | Symmetric, bounded Jensen-Shannon divergence. |
-| `fkl_stable` | Numerically stable calculation on the same input. |
-| `fkl_formula_err` | `abs(fkl_stable - fkl)`, an arithmetic check, not a truncation estimate. |
-| `top1_flip` | Fraction of positions where the greedy token differs from BF16. |
-| `ent_w_top1_flip` | Top-1 flip rate weighted by reference entropy. **Primary.** |
-| `ent_ref` | Mean reference entropy. It varies by topic. |
-| `nll` / `ppl` | Candidate negative log-likelihood of the observed next token and its perplexity. |
-| `nll_cov` / `ppl_cov` | Candidate likelihood metrics on jointly covered targets only. |
-| `nll_ref` / `ppl_ref` | Reference likelihood metrics on all targets. |
-| `nll_ref_cov` / `ppl_ref_cov` | Reference likelihood metrics on jointly covered targets. |
-| `dnll` | `nll_cov - nll_ref_cov`. Positive indicates degradation. |
-| `covered_positions` / `covered_samples` | Jointly covered positions and samples with at least one such position. |
-| `coverage` | Fraction of targets present in both top-k sets. |
-| `target_in_topk` | Fraction of targets in the reference top-k. |
-| `positions` | Token count minus one. There is no prediction for the first token. |
-| `ref_tail` / `cand_tail` | Mean probability mass omitted by top-k on each side. |
-| `id` / `source` | Sample identifier and source. |
+| `fkl` | Measures how much of the reference distribution is lost. Reverse KL answers a different question. |
+| `ent_w_top1_flip` | Plain `top1_flip` weighs every change equally. The weighted rate uses reference entropy, so high-entropy positions contribute more. |
 
-#### Select on two metrics
+**Inspect both.** Weight rounding can change the argmax, while activation rounding
+can change the shape of the distribution. If the metrics disagree, favor the one
+that tracks downstream evaluation more closely.
 
-- `fkl = mean_t Σ p log(p/q)`, where p is the reference and q is the candidate.
-- `ent_w_top1_flip = Σ H_t · flip_t / Σ H_t`. Reference entropy `H_t` gives **more
-  weight to high-entropy positions**.
+Use the other fields for diagnosis:
 
-Lower is better for both. If they disagree, evaluate non-dominated candidates
-downstream. Favor the metric that tracks the affected task; do not invent a fixed
-exchange rate. Check `jsd` and `rkl` for large distribution shifts.
+| Question | Check |
+|---|---|
+| Did the distribution collapse or diverge? | Look for spikes in `jsd` and `rkl`. |
+| Is the approximation reliable? | Check `ref_tail`, `cand_tail` and the arithmetic check `fkl_formula_err`. |
+| Did likelihood deteriorate sharply? | Read `nll_cov`, not `nll`, together with `coverage`. |
 
-NLL is diagnostic. A missed target gets an estimate from uniformly distributed tail
-mass. Read `nll_cov` with `coverage`: the covered set can differ by candidate.
-Missing coverage yields `null`, not zero loss. Perplexity is the exponential of mean NLL.
+**Do not use NLL as a primary selection metric.** When a target is outside top-k,
+its log probability is estimated by distributing the tail uniformly. This can
+inflate `nll`. Use `nll_cov` and check how much is covered.
 
-Use teacher forcing on identical `input_ids`. For divergences, form the union of
-the two top-k sets, distribute missing probability mass on each side and renormalize.
-Average over positions, then weight samples equally. If either mean tail mass exceeds
-`--max-tail` (default 0.10) on any sample, `quality.rankable=false`. Use that result
-only for diagnosis. Increase k and rerun the comparison.
+**Never compare absolute KL across topics.** Token counts, entropy, distributions
+and truncation bias differ. Subtract paired scores within each topic.
 
-Compare paired differences **within a topic**, not absolute KL across topics.
-Distributions, lengths, entropy and truncation bias differ.
+**Scoring requirements:**
 
-- Increasing `k` changes truncation bias. It does not replace independent samples.
-- Inspect paired t statistics as well as mean differences. Treat `|t| < 2` as a
-  tentative tie, not a downstream acceptance rule.
-- Add samples when differences are too small to resolve. Otherwise rely on the
-  downstream benchmark. Check k before ranking layers: small effects can reverse order.
+- **Bias is not variance.** Increasing `k` addresses truncation bias. It does not
+  replace independent samples or consistent paired differences.
+- Rank by **paired, per-sample t statistics**, not by mean differences alone.
+  **Treat `|t| < 2` as a tie.**
+- Sample size limits the smallest resolvable difference. Add samples if necessary.
+  If that is not possible, use the downstream benchmark.
+- **Do not rank layers with an unvalidated k.** Single-layer effects can be as
+  small as the noise, and rankings can reverse.
 
-Repeat these checks on the current base model:
+**Repeat two checks on the current base model:**
 
-1. **BF16 self-check:** `fkl` and `top1_flip` must both be exactly zero per sample.
-   Otherwise investigate determinism or the scoring pipeline before using candidate scores.
-2. **Resolution:** use a pair with a known difference to estimate twice the standard
-   error. Do not claim an effect smaller than that resolution.
+1. **BF16 self-comparison.** Both `fkl` and `top1_flip` must be **exactly zero**.
+   Otherwise check determinism and the scoring path. Disregard candidate scores
+   until the control passes.
+2. **Resolution.** Use a pair with a known difference to measure the two-standard-error
+   resolution. An effect below that resolution is inconclusive.
 
-Measure noise on the current tasks and confirm their drop budgets. Historical results
-are not acceptance thresholds.
+Drop budgets, task noise and passing scores belong to the current evaluation.
+**Do not reuse historical values.**
+
+---
 
 ## 5. Create a model card
 
-Check §7 first. Only run this for a `done` candidate in `summary.json`'s `eligible` list:
+The local card records the completed evaluation. Create it after §7, once `track.py`
+lists the completed variant in `eligible`.
 
 ```bash
-python3 tools/autoquant/expctl.py --run-dir "$RUN_DIR" card "$v" --note "$evidence"
+python3 tools/autoquant/expctl.py --run-dir "$RUN_DIR" card "$v" --note "$description"
 ```
 
-### Naming
+### Naming convention (required)
 
-Use the same `exp_name` for the variant ID, checkpoint parent directory and
-`expctl.py` argument. Keep the YAML, state, KL, evaluation and
-`RUN_DIR/<variant>/model_card.md` names consistent. Include measured performance,
-selection rationale, limitations and reproduction steps in `--note`.
-For an external BF16 task baseline, pass the same `--baseline-json` to `track.py`
-and `card`. Still run the independent self-check. The card is local only.
+**Experiment name (`exp_name`) = variant ID = checkpoint parent directory =
+`expctl.py`'s `<variant>`.**
 
-## 7. Downstream evaluation
+```text
+linear_{format}_{modules}_{algorithm}{_linear_options}-moe_{format}{_algorithm}{_moe_options}{-calibration}
+```
+
+Example: `linear_mxfp8_lg_o_qb_gptq-moe_fp8_block_gptq_alphalist`.
+
+| Part | Values | Rule |
+|---|---|---|
+| `linear_{format}` | `linear_mxfp8`, `linear_fp8_block`, `linear_bf16` | Covers attention projections and shared experts. For BF16, omit the module and algorithm fields. |
+| `{modules}` | `lg` = `linear_gate`, `kva` = `kv_a_proj_with_mqa`, `o` = `o_proj`, `qa` = `q_a_proj`, `qb` = `q_b_proj`, `sh` = shared experts | Join aliases alphabetically with `_`. Omit layer IDs for full coverage; otherwise append `l<ids>`, e.g. `l1_20_30`. Omit `sh` when shared experts follow attention. |
+| `{algorithm}` | `rtn`, `gptq` | Use the group's `algorithm`. |
+| `moe_{format}` | `moe_fp8_block`, `moe_mxfp8` | Routed expert format. |
+| `{_algorithm}` | `rtn`, `gptq` | Routed expert algorithm. |
+| `{_moe_options}` | `alphalist`, `skip<ids>_<format>`, `ctrl` | Include every fallback layer ID. Mark a control with `ctrl`. |
+| `{-calibration}` | Calibration change | Omit for standard calibration. |
+
+- Use `_` **within** a part and `-` **between** Linear, MoE and calibration.
+- **Name the experiment once.** Use the same string in `configs/<variant>.yaml`,
+  `<variant>/state.json`, `kl/kl_<variant>.json`, `<save_root>/<variant>/out`,
+  the `expctl.py` command and the local card directory.
+- Choose the name before creating the card. State **which layers and which recipe**
+  changed in `--note`. Check the expected draft weights first (§2).
+
+---
+
+## 7. Set up evaluation tasks and resources
 
 ### 7.1 Acceptance criteria
 
-Confirm each budget before evaluation. `score = raw metric * scale`.
+**Confirm the passing threshold before evaluation.** Do not reject a candidate
+against an assumed threshold.
 
-- Higher is better: `candidate >= baseline - allowed_drop`.
-- Lower is better: `candidate <= baseline + allowed_drop`.
-- With `scale: 100`, compare fractional metrics in percentage points.
-- `allowed_drop: null` reports deltas without a pass decision.
+Use the current task definition and its `allowed_drop`. For a higher-is-better
+score, `test >= baseline - allowed_drop`. Different dataset versions are different
+tasks, not alternative thresholds for the same score.
 
-One task cannot offset another. Missing results and grader failures are neither zeros
-nor passes. `unassessed` means missing evidence or budget. `incomparable` indicates
-an identity, sample or protocol mismatch. Only completed candidates with a matching
-PTQ manifest and a place in `eligible` qualify for a card.
+**State how repeated runs are aggregated.** A mean, a trimmed mean and the higher
+score from a permitted retest can give different verdicts for the same candidate.
+Use the rule agreed for that task. Recheck the active rule before submission;
+do not copy thresholds from an old snapshot.
 
-### 7.4 Select and track tasks
+### 7.4 Create and track evaluation tasks
 
-Check the [dataset inventory](../../dataset/README.md) and
-[evaluation guide](../../evaluation/README.md). Questions live in
-`dataset/<name>/question.jsonl`, alongside any `prepare_*.py` script.
-`evaluation/prepare_eval_data.py` handles both choice tasks and exposes subcommands
-for the other five datasets. Reserve test-only data for the locked finalist.
-Never fill calibration gaps with evaluation questions.
-
-| Task | Usage |
-|---|---|
-| ARC-Challenge, MMLU-Pro | Bundled validation samples check rendering, labels and option distributions. They are not independent test sets. |
-| Apex 2025 | Import locally for permitted non-commercial use. `math_boxed` handles limited arithmetic. |
-| Pencil | Prepare with `pencil --board` and replay moves with `pencil_board`. |
-| MRCR | Three examples. Report by needle count and length bin. Do not truncate. |
-| AA-LCR, CritPt | Generate answers for external grading. Never execute answers or count ungraded results as passes. |
-
-Full evaluation covers **every required task** with identical IDs, versions, templates,
-decoding and inference settings. For subsets, use separate directories and measure BF16
-again. Subset results cannot replace the full suite.
-
-1. Screen sensitive validation sources first.
-2. Run the full suite only when all validation tasks pass §7.1.
-3. Resolve missing items and grader failures. Agree on repeats and aggregation in advance.
-   Do not select the highest score after the fact.
-4. For persistent failures, isolate the affected capability using independent
-   development samples from the same topic (§4.1).
-
-For a final holdout, create `RUN_DIR/holdout/` **before searching**. Use
-`validation_verdict` to lock a single `ckpt_id`. Write only BF16 and that finalist's
-holdout runs there. Rerun `track.py` on the original `RUN_DIR`. Do not use holdout
-results to tune, resample, select layers or choose another finalist, even after a failure.
-
-### 7.5 Record progress with `expctl.py` and `MEMORY.md`
-
-`run_ptq.py` records stages through `quantized`. The agent records each later
-transition. `set` updates the journal; it does not check the prerequisites.
+Start from the baseline task. Change the checkpoint, requested dataset scope and
+allocated resources. Inherit the inference and decoding settings, including parallelism,
+KV cache and backend options. Do not reconstruct the task just from its name.
+Use a separate run directory for a [validation subset](../../tools/autoquant/benchmarks/README.md).
+Keep `TASKS` and the run directory identical within each baseline and candidate pair.
 
 ```bash
-# Record each stage change.
-ctl=(python3 tools/autoquant/expctl.py --run-dir "$RUN_DIR")
-"${ctl[@]}" ls --json
-# On failure:
-# "${ctl[@]}" set "$v" --stage failed --note "$reason"
+bench=(python3 tools/autoquant/benchmarks/run.py --run-dir "$RUN_DIR" --config "$TASKS" \
+       --tp 8 --max-num-seqs 4)
+"${bench[@]}" --baseline --model "$MODEL"
+"${bench[@]}" --variant "$v" --model "$SAVE_ROOT/$v/out" "${kernels[@]}"
 ```
 
-- Use the stage names in the workflow. On failure, record `failed` with a reason in
-  `--note` so the run does not appear to be in progress.
-- Use the §5 variant name throughout. Do not introduce separate aliases.
-- Append decisions, failed settings, current progress and open questions to
-  `WORK_DIR/MEMORY.md` through `--note`. Read it, `state.json` and `manifest.json`
-  before recovery. Only use `run_ptq.py --resume` when inputs, config and fingerprints
-  match. Verify already exported checkpoint identities.
+**Full evaluation** runs every dataset in the selected suite without a subset filter.
+One or two sensitive datasets do not constitute a full run.
 
-## 8. End-to-end example
+**Evaluation order** (do not start with the full suite):
 
-Use the Qwen3 Dense spec from §2.2 to compare full quantization with keeping the
-selected Linear projections of layer 1 in BF16. No expert fallback is involved.
+1. Run the validation datasets first.
+2. Only if **every validation dataset** meets its budget (§7.1), run the **full suite**.
+3. **Allow one retest** on a dataset that loses accuracy. A grader error or null score
+   requires a rerun; it is not a score.
+4. If the retest still fails, isolate that dataset for validation (§4.1). Use KL and
+   entropy-weighted top-1 flips to identify the affected capability, then test Linear
+   sensitivity or adjust that family's calibration quota. **Do not guess by rerunning
+   the benchmark repeatedly.**
 
-In one Bash session, choose a new `RUN_DIR` and save `RUN_DIR/spec.yaml`. Set `MODEL`,
-`CALIB` (calibration JSONL), `VAL_INPUT` (independent KL data), `TASKS` (downstream
-validation YAML), `TP`, `K` and the authorized `CUDA_VISIBLE_DEVICES`. Do not rebuild
-an existing reference under the same protocol. Reserve `holdout/` before searching
-if required (§7.4).
+Use `python3 tools/autoquant/track.py --run-dir "$RUN_DIR"` to summarize progress,
+candidate verdicts, task scores and KL results in `report.md` and `summary.json`.
+
+### 7.5 Record progress with `expctl.py` and `MEMORY.md` at every stage change
+
+The tracker reads KL and evaluation scores. It cannot infer what a variant is doing
+from the scores alone. Record each transition or an active job may appear pending.
+
+```bash
+ctl=(python3 tools/autoquant/expctl.py --run-dir "$RUN_DIR")
+"${ctl[@]}" set "$v" --stage pending --config "$RUN_DIR/configs/$v.yaml"
+# run_ptq.py records calibration and quantization.
+"${ctl[@]}" set "$v" --stage scoring --ckpt "$SAVE_ROOT/$v/out"
+"${ctl[@]}" set "$v" --stage scored --kl "$RUN_DIR/kl/kl_$v.json"
+"${ctl[@]}" set "$v" --stage evaluating
+"${ctl[@]}" set "$v" --stage done --eval "$RUN_DIR/eval/$v/metrics.json"
+"${ctl[@]}" ls --json
+```
+
+- Stages: `pending`, `calibrating`, `quantizing`, `quantized`, `scoring`, `scored`,
+  `evaluating`, `done`, `failed`. **Report failures as `failed` with the cause in
+  `--note`**. Otherwise a failed job just looks slow.
+- **`<variant>` must be the `exp_name` from §5.** Do not introduce a shorter alias.
+- **Register unstarted variants as `pending`** with `--config` to show the size
+  of the search.
+- Calibration can be shared. Record each distinct calibration job that runs in parallel.
+- Use `--note` to explain why a job is waiting.
+- Update `WORK_DIR/MEMORY.md` at every stage change. Record progress, candidates,
+  conclusions, open questions and failed TP, memory or parameter combinations.
+  Use this record to resume after an interruption.
+
+---
+
+## 8. Complete command sequence: a few fallback layers
+
+Start with the prepared data, BF16 control (§4) and task baseline (§7.4).
+This example requires a [spec with a supported packed expert group](../../tools/autoquant/README.md#expert-fallback).
+It does not apply to the stock Flash FP8 expert group.
+Set `anchor`, `err2`, `err3`, `block` and `ends` to the full variant names for
+the control, two error-ranked sets, a contiguous block and a split set within
+the §2.2 budget. Use the same candidate kernel flags for scoring and evaluation.
 
 ```bash
 set -euo pipefail
 AQ=tools/autoquant
-J="$AQ/judger"
-SAVE_ROOT="$RUN_DIR/checkpoints"
 ctl=(python3 "$AQ/expctl.py" --run-dir "$RUN_DIR")
-# 0) Prepare data and preflight each variant.
-python3 "$AQ/quant/prepare.py" --src "$CALIB" --hf "$MODEL" --mode chunked --ctx 2048 \
-  --seed 0 --out "$RUN_DIR/calibration/ptq_data.jsonl"
-gen=(python3 "$AQ/quant/genconfig.py" --spec "$RUN_DIR/spec.yaml" --model "$MODEL" --save-root "$SAVE_ROOT")
-"${gen[@]}" --list
-variants=(anchor anchor_skip_l1)
-"${gen[@]}" --only "${variants[@]}"
+variants=("$anchor" "$err2" "$err3" "$block" "$ends")
+
+# 0) Generate the configs.
+python3 "$AQ/quant/genconfig.py" --spec "$RUN_DIR/spec.yaml" --model "$MODEL" \
+  --save-root "$SAVE_ROOT" --only "${variants[@]}"
 for v in "${variants[@]}"; do
-  python3 "$AQ/quant/run_ptq.py" --dry-run -c "$RUN_DIR/configs/$v.yaml"
+  "${ctl[@]}" set "$v" --stage pending --config "$RUN_DIR/configs/$v.yaml"
 done
-```
 
-**Stop here in preflight mode.** In search mode, establish the BF16 task baseline
-and independent self-check. Stop if either fails.
-
-```bash
-common=(--tp "$TP" --max-num-seqs 1)
-bench=(python3 "$AQ/benchmarks/run.py" --run-dir "$RUN_DIR" --config "$TASKS" "${common[@]}")
-"${bench[@]}" --baseline --model "$MODEL"
-python3 "$J/build_val_set.py" --model "$MODEL" --input "$VAL_INPUT" --out "$RUN_DIR/val.jsonl" --seed 0
-kl=(--run-dir "$RUN_DIR" --val "$RUN_DIR/val.jsonl" --k "$K" "${common[@]}")
-python3 "$J/kl_score.py" ref --model "$MODEL" "${kl[@]}"
-python3 "$J/kl_score.py" score --bf16 --model "$MODEL" "${kl[@]}"
-```
-
-```bash
 # 1) Quantize one variant at a time.
-kernels=()  # Reuse for KL and downstream runs.
 for v in "${variants[@]}"; do
   python3 "$AQ/quant/run_ptq.py" -c "$RUN_DIR/configs/$v.yaml"
-  # 2) Score and record progress.
+done
+
+# 2) Score serially on one host. Record each stage as it happens.
+for v in "${variants[@]}"; do
   "${ctl[@]}" set "$v" --stage scoring --ckpt "$SAVE_ROOT/$v/out"
-  if python3 "$J/kl_score.py" score --name "$v" --model "$SAVE_ROOT/$v/out" "${kl[@]}" "${kernels[@]}"; then
+  if RUN_DIR="$RUN_DIR" VARIANT_ROOT="$SAVE_ROOT" bash "$AQ/judger/score.sh" "$v" -- \
+       --tp 8 --max-num-seqs 4 --k "$K" "${kernels[@]}"; then
     "${ctl[@]}" set "$v" --stage scored --kl "$RUN_DIR/kl/kl_$v.json"
   else
     "${ctl[@]}" set "$v" --stage failed --note "KL scoring failed"
     exit 1
   fi
 done
-# 3) Compare paired results.
-python3 "$J/report.py" --kl-dir "$RUN_DIR/kl" --baseline anchor --per-source
+
+# 3) Summarize.
+unset v
+python3 "$AQ/judger/report.py" --kl-dir "$RUN_DIR/kl" --baseline "$anchor" --per-source
 ```
 
-Set `v` explicitly for each shortlisted candidate before running the following block.
-Read `report.md` and `summary.json`. Check per-task losses, coverage, fallbacks,
-actual kernels and performance. Complete §7.4 before creating a card (§5).
+Set `v` to the selected experiment name from the comparison. After validation
+passes, use `bench` from §7.4 with the full suite and its matching baseline.
 
 ```bash
+# 4) Evaluate the selected candidate on the full suite.
 "${ctl[@]}" set "$v" --stage evaluating
 if "${bench[@]}" --variant "$v" --model "$SAVE_ROOT/$v/out" "${kernels[@]}"; then
   "${ctl[@]}" set "$v" --stage done --eval "$RUN_DIR/eval/$v/metrics.json"
-  python3 "$AQ/track.py" --run-dir "$RUN_DIR"
 else
-  "${ctl[@]}" set "$v" --stage failed --note "Downstream evaluation failed"
+  "${ctl[@]}" set "$v" --stage failed --note "Evaluation failed"
   exit 1
 fi
+
+# 5) Refresh the scores.
+python3 "$AQ/track.py" --run-dir "$RUN_DIR"
+
+# 6) Only after the full evaluation passes, create the local card (§5).
+# "${ctl[@]}" card "$v" --note "$description"
 ```
+
+---
 
 ## 9. File map
 
-[Task prompt](../../tools/autoquant/PROMPT.md) · [Chinese guide](../../tools/autoquant/README_cn.md) ·
-[Installation and examples](../../tools/autoquant/README.md)
+### Reference documents
 
-| Path | Purpose |
+| File | Contents |
 |---|---|
-| [judger/kl_score.py](../../tools/autoquant/judger/kl_score.py) | Generate references and score candidates. |
-| [quant/genconfig.py](../../tools/autoquant/quant/genconfig.py) | Expand a spec and validate targets against the index. |
-| [judger/report.py](../../tools/autoquant/judger/report.py) | Report absolute values, paired differences and per-source statistics. |
-| [quant/splice.py](../../tools/autoquant/quant/splice.py) | Swap isolated trunk expert shards. |
-| [check_runtime.py](../../tools/autoquant/check_runtime.py) / [adapters](../../tools/autoquant/quant/adapters/__init__.py) | Check runtime and model support. |
-| [quant/prepare.py](../../tools/autoquant/quant/prepare.py) / [calib_data.py](../../tools/autoquant/quant/calib_data.py) | Render, mix and validate calibration data. |
-| [quant/run_ptq.py](../../tools/autoquant/quant/run_ptq.py) / [recipe.py](../../tools/autoquant/quant/recipe.py) | Preflight, collect, quantize and audit exports. |
-| [judger/build_val_set.py](../../tools/autoquant/judger/build_val_set.py) / [score.sh](../../tools/autoquant/judger/score.sh) | Freeze samples and queue local scoring. |
-| [judger/emulation/](../../tools/autoquant/judger/emulation/README.md) / [metrics.py](../../tools/autoquant/judger/metrics.py) | Emulate QDQ and compute metrics. |
-| [judger/gen_sensitivity.py](../../tools/autoquant/judger/gen_sensitivity.py) | Generate sensitivity tables (§1.2.6). |
-| [benchmarks/run.py](../../tools/autoquant/benchmarks/run.py) / [data preparation](../../evaluation/prepare_eval_data.py) / [answer generation](../../evaluation/generate_answers.py) | Run comparisons. Use `run.py generate` for instrumented generation. |
-| [expctl.py](../../tools/autoquant/expctl.py) / [track.py](../../tools/autoquant/track.py) | Record stages, check acceptance and create local cards. |
+| [AutoQuant README](../../tools/autoquant/README.md) | Local templates, calibration, command examples and runtime options |
+| [Scoring guide](../../tools/autoquant/judger/README.md) | Reference setup, fields and interpretation |
+| [Evaluation guide](../../tools/autoquant/benchmarks/README.md) | Task configuration and acceptance criteria |
+
+### Experiment scripts
+
+| File | Purpose |
+|---|---|
+| [expctl.py](../../tools/autoquant/expctl.py) | Record and query each variant's stage (§7.5). |
+| [report.py](../../tools/autoquant/judger/report.py) | Export layer, block and Linear sensitivity data as JSON tables (§1.2.6). |
+
+### Tools
+
+| Path under `tools/autoquant/` | Purpose |
+|---|---|
+| [judger/kl_score.py](../../tools/autoquant/judger/kl_score.py) | Build the reference and score QDQ emulation with `ref` and `score`. |
+| [quant/genconfig.py](../../tools/autoquant/quant/genconfig.py) | Expand `spec.yaml` into PTQ YAMLs and reject groups with no matches. |
+| [judger/report.py](../../tools/autoquant/judger/report.py) | Compare absolute scores, paired ΔKL and t statistics by topic. |
+| [track.py](../../tools/autoquant/track.py) | Summarize evaluation status and scores. |
+| [quant/splice.py](../../tools/autoquant/quant/splice.py) | Splice compatible trunk expert layers. |
+| [judger/score.sh](../../tools/autoquant/judger/score.sh) | Score a queue with optional `@act`, `@re_w` or `@re_wa` controls. |
+| [judger/build_val_set.py](../../tools/autoquant/judger/build_val_set.py) | Build validation trajectories from local exports. |
+| [quant/prepare.py](../../tools/autoquant/quant/prepare.py), [quant/calib_data.py](../../tools/autoquant/quant/calib_data.py) | Render, mix and check calibration inputs. |
+| [quant/run_ptq.py](../../tools/autoquant/quant/run_ptq.py) | Collect statistics and export quantized weights. |
+| [benchmarks/run.py](../../tools/autoquant/benchmarks/run.py) | Run the baseline and candidate tasks. |
+| [judger/emulation](../../tools/autoquant/judger/emulation/README.md) | Expert scales, Linear activation QDQ and projection ablations. |

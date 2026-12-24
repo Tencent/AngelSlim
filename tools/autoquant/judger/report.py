@@ -1,20 +1,23 @@
 # Copyright 2026 Tencent Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Compare candidates on the same validation samples, with paired deltas per source."""
+"""Compare KL scores and optionally export paired sensitivity tables by source."""
 
 from __future__ import annotations
 
 import argparse
 import math
+import re
 import statistics
 import sys
+from collections import defaultdict
 from pathlib import Path
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
 from evaluation.data_utils import atomic_output, read_json, write_json  # noqa: E402
+from tools.autoquant.expctl import variant_name  # noqa: E402
 from tools.autoquant.judger import execution, metrics  # noqa: E402
 from tools.autoquant.judger.metrics import PRIMARY  # noqa: E402
 
@@ -142,18 +145,19 @@ def compare(results, baseline=None, *, ablation=False):
     }
 
 
-def annotate_layers(tables, config_dir, group):
+def routed_layers(names, config_dir, group, *, allow_missing=False):
     """Use the same router as export, including ignores and group precedence."""
     import yaml
 
     from tools.autoquant.quant import genconfig
 
     indices, layers = {}, {}
-    for row in tables["overall"]:
-        name = row["variant"]
-        path = config_dir / f"{name}.yaml"
+    for name in names:
+        path = config_dir / f"{variant_name(name)}.yaml"
         if not path.is_file():
-            continue  # e.g. the BF16 control
+            if allow_missing:
+                continue  # e.g. the BF16 control in an ordinary report
+            raise ValueError(f"missing candidate YAML for {name}")
         cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
         model = Path(cfg["model"]["model_path"])
         if model not in indices:
@@ -165,16 +169,134 @@ def annotate_layers(tables, config_dir, group):
         adapter.prepare(cfg, index)
         genconfig.configure_collection(cfg, adapter, template=True)
         hits = genconfig.verify(cfg, index)[0]
+        layers[name] = None
         if group in hits:
             layers[name] = sorted(
                 {i for key in hits[group] if (i := adapter.trunk_layer(key)) is not None}
             )
-    if not layers:
+    if not any(ids is not None for ids in layers.values()):
         raise ValueError(f"no candidate YAML with group {group!r} in {config_dir}")
-    for rows in (tables["overall"], *tables["by_source"].values()):
+    return layers
+
+
+def layer_changes(layers, anchor):
+    """A disabled group has no routed layers. A missing YAML is not a disabled group."""
+    base = set(layers[anchor] or ())
+    return {
+        name: sorted(base.symmetric_difference(ids or ()))
+        for name, ids in layers.items()
+        if name != anchor
+    }
+
+
+def _measurement(cell):
+    """Parse a legacy 'delta (t)' cell; unavailable measurements stay missing."""
+    # Older tables use a Chinese prefix for "not measured".
+    missing = ("not measured", "\u6d4b\u4e0d\u5230")
+    if cell.lower() in {"", "-", "—", "n/a"} or cell.lower().startswith(missing):
+        return None
+    value, sep, tail = cell.partition("(")
+    if sep and not tail.endswith(")"):
+        raise ValueError(f"invalid sensitivity cell: {cell}")
+    val, t = float(value), float(tail[:-1]) if sep else None
+    if not math.isfinite(val) or (t is not None and not math.isfinite(t)):
+        raise ValueError("non-finite sensitivity measurement")
+    return {"val": val, "t": t}
+
+
+def import_linear_tables(path):
+    """Import display-only Markdown tables, never KL samples."""
+    tables = []
+    title = header = None
+    for raw in Path(path).read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line.startswith("#"):
+            title = line[4:].strip() if line.startswith("### ") else None
+            header = None
+        elif title and line.startswith("|"):
+            cells = [c.replace("**", "").strip() for c in line.strip("|").split("|")]
+            if header is None:
+                header = cells
+                rows = []
+                tables.append({"name": title, "columns": header, "rows": rows})
+            elif all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+                continue
+            else:
+                if len(cells) < 3 or len(cells) != len(header):
+                    raise ValueError(f"{title}: inconsistent sensitivity columns")
+                labels = [int(c) if c.isdigit() else c for c in cells[:2]]
+                rows.append([*labels, *(_measurement(c) for c in cells[2:])])
+    if not tables or any(not t["rows"] for t in tables):
+        raise ValueError("expected nonempty sensitivity tables under ### headings")
+    return {
+        "title": "Linear sensitivity (imported)",
+        "diagnostic_only": True,
+        "note": "Imported Markdown; no verified per-example scores. Not for candidate selection.",
+        "tables": tables,
+    }
+
+
+def write_sensitivity(comparison, base, candidates, out, changes):
+    """Use the report's verified pairings and routing, excluding the anchor and BF16."""
+    name = base["name"]
+    axis = comparison.get("ablation_axis")
+    scan = re.compile(rf"(?:{re.escape(name)}_skip_l|spl2_l)(\d+)")
+    tables = defaultdict(list)
+    for source, rows in comparison["by_source"].items():
+        groups = defaultdict(list)
         for row in rows:
-            row["layers"] = layers.get(row["variant"])
-    tables["layer_group"] = group
+            variant = row["variant"]
+            if variant not in candidates:
+                continue
+            if row.get("warning"):
+                raise ValueError(f"{variant}: {row['warning']}; cannot rank layers")
+            cells = []
+            for metric in PRIMARY:
+                diff = row[f"paired_{metric}"]
+                cells.append({"val": diff["delta"], "t": diff["t"]})
+            if axis:
+                key = "moe_ablation" if axis.startswith("moe_") else "linear_ablation"
+                groups[key].append([variant, row["n"], row["fkl"], *cells])
+                continue
+            layers = changes.get(variant)
+            single = scan.fullmatch(variant)
+            if single:
+                layer = int(single[1])
+                if layers is not None and layers != [layer]:
+                    raise ValueError(f"{variant}: scan label disagrees with routed layer change")
+                groups["per_layer"].append([layer, row["n"], *cells])
+                continue
+            groups["variants"].append([variant, row["n"], *cells])
+            interval = re.fullmatch(r"(?:skip|block)(\d+)_(\d+)", variant)
+            if layers or (layers is None and interval):
+                label = ",".join(map(str, layers)) if layers else f"{interval[1]}-{interval[2]}"
+                groups["block4"].append([variant, label, row["n"], row["fkl"], *cells])
+        for key, values in groups.items():
+            x = "layer" if key == "per_layer" else "variant"
+            columns = [x, "layers", "n"] if key == "block4" else [x, "n"]
+            if key == "block4" or axis:
+                columns.append("fkl")
+            tables[key].append(
+                {
+                    "name": source,
+                    "columns": [*columns, *(f"Δ{metric}" for metric in PRIMARY)],
+                    "rows": sorted(values, key=lambda r: r[0]),
+                    "bar": {"x": x, "y": "Δfkl", "good": "low"},
+                }
+            )
+    for key, entries in tables.items():
+        write_json(
+            out / f"sens_{key}.json",
+            {
+                "title": f"Sensitivity vs {name}: {key}",
+                "note": "Candidate minus anchor; negative means lower error. t is paired.",
+                "reference_id": base.get("reference_id"),
+                "diagnostic_only": bool(axis),
+                "ablation_axis": axis,
+                "layer_group": comparison.get("layer_group"),
+                "tables": entries,
+            },
+        )
 
 
 def render(tables, baseline=None, per_source=True, sort="fkl"):
@@ -245,33 +367,42 @@ def render(tables, baseline=None, per_source=True, sort="fkl"):
     return "\n".join(lines) + "\n"
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kl-dir", required=True, type=Path)
-    parser.add_argument("--baseline", help="anchor variant name or path to its kl_*.json")
-    parser.add_argument("--per-source", action="store_true", help="include per-topic tables")
-    parser.add_argument("--layers-of", type=Path, help="directory of generated candidate YAMLs")
-    parser.add_argument("--group", help="show trunk layers routed to this group")
-    parser.add_argument("--ablation", action="store_true", help="same-weight diagnostic contrast")
-    parser.add_argument("--sort", choices=PRIMARY, default="fkl")
-    parser.add_argument("--out", type=Path, help="Markdown; defaults to stdout")
-    parser.add_argument("--json-out", type=Path)
-    args = parser.parse_args(argv)
-    if bool(args.layers_of) != bool(args.group):
-        parser.error("use --layers-of and --group together")
+def _report(args):
     results = collect(args.kl_dir)
     base = None
     if args.baseline:
-        name = Path(args.baseline).stem.removeprefix("kl_")
-        if Path(args.baseline).is_file():
-            base = read_json(args.baseline)
+        path = Path(args.baseline)
+        name = path.stem.removeprefix("kl_")
+        if path.is_file():
+            local = args.kl_dir / f"kl_{name}.json"
+            base = results[name] if name in results and local.samefile(path) else read_json(path)
         else:
-            base = results.get(args.baseline) or results.get(name)
+            name = args.baseline if args.baseline in results else name
+            base = results.get(name)
         if not base:
-            parser.error(f"unknown KL anchor: {args.baseline}")
+            raise ValueError(f"unknown KL anchor: {args.baseline}")
+        base = dict(base, name=base.get("name") or name)
     tables = compare(results, base, ablation=args.ablation)
+    changes = {}
+    if args.sensitivity_dir:
+        candidates = {
+            k for k, r in results.items() if k != base["name"] and not r.get("bf16_control")
+        }
+        if not candidates:
+            raise ValueError("no ablations to compare with the anchor")
     if args.layers_of:
-        annotate_layers(tables, args.layers_of, args.group)
+        names = [base["name"], *sorted(candidates)] if args.sensitivity_dir else results
+        layers = routed_layers(
+            names, args.layers_of, args.group, allow_missing=not args.sensitivity_dir
+        )
+        tables["layer_group"] = args.group
+        for rows in (tables["overall"], *tables["by_source"].values()):
+            for row in rows:
+                row["layers"] = layers.get(row["variant"])
+        if args.sensitivity_dir:
+            changes = layer_changes(layers, base["name"])
+    if args.sensitivity_dir:
+        write_sensitivity(tables, base, candidates, args.sensitivity_dir, changes)
     text = render(tables, args.baseline, args.per_source, args.sort)
     if args.out:
         with atomic_output(args.out) as stream:
@@ -280,6 +411,42 @@ def main(argv=None):
         print(text, end="")
     if args.json_out:
         write_json(args.json_out, tables)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kl-dir", type=Path, help="directory of kl_*.json results")
+    parser.add_argument("--baseline", help="anchor variant name or path to its kl_*.json")
+    parser.add_argument("--per-source", action="store_true", help="include per-topic tables")
+    parser.add_argument("--layers-of", type=Path, help="directory of generated candidate YAMLs")
+    parser.add_argument("--group", help="show trunk layers routed to this group")
+    parser.add_argument("--ablation", action="store_true", help="same-weight diagnostic contrast")
+    parser.add_argument("--sort", choices=PRIMARY, default="fkl")
+    parser.add_argument("--out", type=Path, help="Markdown; defaults to stdout")
+    parser.add_argument("--json-out", type=Path)
+    parser.add_argument("--sensitivity-dir", type=Path, help="write per-source sens_*.json tables")
+    parser.add_argument("--sensitivity-md", type=Path, help="import display-only Linear tables")
+    args = parser.parse_args(argv)
+    if bool(args.layers_of) != bool(args.group):
+        parser.error("use --layers-of and --group together")
+    if args.sensitivity_md and not args.sensitivity_dir:
+        parser.error("--sensitivity-md requires --sensitivity-dir")
+    if not args.kl_dir and (
+        not args.sensitivity_md or args.baseline or args.layers_of or args.out or args.json_out
+    ):
+        parser.error("provide --kl-dir for KL comparisons")
+    if args.kl_dir and args.sensitivity_dir and not args.baseline:
+        parser.error("sensitivity tables require --baseline")
+    if args.ablation and (args.layers_of or args.sensitivity_md):
+        parser.error("keep runtime ablations separate from recipe scans and Markdown imports")
+    try:
+        imported = import_linear_tables(args.sensitivity_md) if args.sensitivity_md else None
+        if args.kl_dir:
+            _report(args)
+        if imported:
+            write_json(args.sensitivity_dir / "sens_linear_ablation.json", imported)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
