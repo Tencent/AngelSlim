@@ -75,7 +75,9 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
     fp8_max = torch.finfo(torch.float8_e4m3fn).max
 
     block_size_m, block_size_n = weight_block_size
+    tensorwise = block_size_m == -1 and block_size_n == -1
     rows, cols = param.shape[-2:]
+    lead_shape = tuple(param.shape[:-2])
     original_device = param.device  # noqa: F841
 
     # Tensor-wise
@@ -83,18 +85,21 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
         block_size_m = rows
     if block_size_n == -1 or block_size_n > cols:
         block_size_n = cols
+    num_blocks_m = math.ceil(rows / block_size_m)
+    num_blocks_n = math.ceil(cols / block_size_n)
 
     # Padding (done on the same device as input to avoid unnecessary transfers)
     if rows % block_size_m != 0:
         pad = torch.zeros(
-            [*param.shape[:-2], block_size_m - rows % block_size_m, cols],
+            [*lead_shape, block_size_m - rows % block_size_m, cols],
             dtype=param.dtype,
             device=param.device,
         )
         param = torch.concat([param, pad], dim=-2)
     if cols % block_size_n != 0:
+        # Use the (possibly row-padded) row count, not the original one.
         pad = torch.zeros(
-            [*param.shape[:-2], rows, block_size_n - cols % block_size_n],
+            [*lead_shape, param.shape[-2], block_size_n - cols % block_size_n],
             dtype=param.dtype,
             device=param.device,
         )
@@ -106,9 +111,9 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
         param.float()
         .reshape(
             -1,
-            math.ceil(rows / block_size_m),
+            num_blocks_m,
             block_size_m,
-            math.ceil(cols // block_size_n),
+            num_blocks_n,
             block_size_n,
         )
         .permute(0, 1, 3, 2, 4)
@@ -117,10 +122,11 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
     del param
     torch.cuda.empty_cache()
 
-    # Calculate scaling factor for each block
+    # Calculate scaling factor for each block. An all-zero block gets scale 1 so that
+    # it quantizes to zeros instead of 0 * inf = NaN.
     max_abs = torch.amax(torch.abs(param_value), dim=(-1, -2))
+    max_abs = torch.where(max_abs == 0, torch.full_like(max_abs, fp8_max), max_abs)
     scale_inv = fp8_max / max_abs
-    scale_orig_shape = scale_inv.shape
     scale_inv = scale_inv.unsqueeze(-1).unsqueeze(-1)
 
     # Quantize the weights
@@ -133,7 +139,13 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
     quantized_param = quantized_param.permute(0, 1, 3, 2, 4)
     quantized_param = quantized_param.reshape(param_value_shape)[..., :rows, :cols]
 
-    scale_inv = scale_inv.reshape(scale_orig_shape).squeeze().reciprocal()
+    # Keep the block grid as (..., rows/bm, cols/bn) even when one side has a
+    # single block; only the tensor-wise scale collapses to one value per matrix.
+    if tensorwise:
+        scale_inv = scale_inv.reshape(lead_shape)
+    else:
+        scale_inv = scale_inv.reshape(*lead_shape, num_blocks_m, num_blocks_n)
+    scale_inv = scale_inv.reciprocal()
 
     return quantized_param.contiguous(), scale_inv.contiguous()
 
