@@ -41,6 +41,7 @@ BENCHMARK_FIELDS = (
     "model_type",
     "head_dim",
     "max_len",
+    "limit",
     "dataset",
 )
 
