@@ -260,9 +260,8 @@ def sanitize_model_id(model_path: str) -> str:
 # between drivers).
 # ---------------------------------------------------------------------------
 
-# Default accuracy sweep: dense + every registered sparse algorithm. Kept as a
-# single named constant so a smoke test can assert it equals `dense` + the live
-# registry — i.e. no algorithm can silently fall out of the default run.
+# Shared serial and parallel accuracy sweep. CoSA is opt-in because it requires
+# the internal hpc extension and has no PyTorch reference implementation.
 DEFAULT_VARIANTS = (
     "dense,a_shape,tri_shape,minference,flexprefill," "xattention,flashprefill,vecattention,stem"
 )
@@ -273,6 +272,9 @@ def _accuracy_variant_kwargs(variant: str, seq_len: int, allow_pseudo_sparse: bo
     budgets where they exist; adds the two the perf sweep doesn't cover (stem,
     vecattention) at their shipped operating points. The dense baseline takes no
     kwargs (it is never patched)."""
+    if variant == "cosa":
+        # The parallel runner allows a fallback, but CoSA rejects that option.
+        return {}
     if variant == "stem":
         # block_sparse_attn may be unbuilt; allow_pseudo_sparse routes to the
         # torch reference rather than hard-failing.
@@ -297,6 +299,9 @@ def _kernel_path(variant: str, head_dim: int) -> str:
     try:
         if variant == "dense":
             return "dense"
+        if variant == "cosa":
+            # A successful CoSA run always used the kernel.
+            return "real"
         if variant == "stem":
             import importlib
 

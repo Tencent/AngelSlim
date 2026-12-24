@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Official LongBench (v1) accuracy run via the NATIVE lm-evaluation-harness,
-# fanned out across the visible GPUs: `dense` + EVERY registered sparse algorithm
-# (the variant set is DERIVED from the registry, not hardcoded), one variant per
+# fanned out across the visible GPUs with the same defaults as the serial driver.
+# Set LBLM_VARIANTS=dense,cosa to opt into CoSA with triton and hpc. One variant per
 # process pinned to its own GPU, then merge the per-variant JSONs.
 #
 # This drives the lm-eval `longbench` task group (21 tasks, EN+ZH). Each variant
@@ -23,7 +23,7 @@
 # Env overrides: LBLM_VARIANTS=a,b,c, LBLM_NGPU=N, LBLM_TASKS=t1,t2, LBLM_MAXLEN.
 #
 # Usage:
-#   bash evaluation/run_longbench_lmeval_parallel.sh              # full longbench, all variants
+#   bash evaluation/run_longbench_lmeval_parallel.sh              # full longbench, default variants
 #   bash evaluation/run_longbench_lmeval_parallel.sh --limit 20   # smoke, fewer items/task
 
 set -u
@@ -50,23 +50,10 @@ if [ -n "${LBLM_PROXY:-}" ]; then
   export https_proxy="$LBLM_PROXY" http_proxy="$LBLM_PROXY"
 fi
 
-# Variant set DERIVED from the registry — dense first, then every registered
-# algorithm. LBLM_VARIANTS overrides for a subset run.
-if [ -n "${LBLM_VARIANTS:-}" ]; then
-  IFS=',' read -r -a VARIANTS <<< "$LBLM_VARIANTS"
-else
-  _algos="$("$PY" - <<'PYEOF'
-import angelslim.compressor.sparsity.algorithms  # noqa: F401  (register)
-from angelslim.compressor.sparsity.registry import SparsityAlgorithmRegistry
-print(" ".join(sorted(SparsityAlgorithmRegistry.available())))
-PYEOF
-)"
-  if [ -z "$_algos" ]; then
-    echo "[lblm-par] ERROR: could not enumerate the sparse-algorithm registry"
-    exit 2
-  fi
-  VARIANTS=(dense $_algos)
+if [ -z "${LBLM_VARIANTS:-}" ]; then
+  LBLM_VARIANTS="$("$PY" -c 'from evaluation.sparse_benchmark import DEFAULT_VARIANTS; print(DEFAULT_VARIANTS)')" || exit 2
 fi
+IFS=',' read -r -a VARIANTS <<< "$LBLM_VARIANTS"
 
 # Round-robin over the visible GPUs (surplus variants share a card — two 32K
 # jobs coexist on one 96 GB H20; OOM is reported as a problem, not a wrong score).
