@@ -121,12 +121,7 @@ class DeepSeek(BaseLLMModel):
             for k, v in observer_layers_dict.items()
             if k.startswith(self.block_name) and not any(name in k for name in names)
         }
-        if self.quant_config.custom_observe_layers_names != "default":
-            for custom_observe_name in self.quant_config.custom_observe_layers_names:
-                for default_name in observer_layers_dict.keys():
-                    if custom_observe_name not in default_name:
-                        observer_layers_dict.pop(default_name)
-        return observer_layers_dict
+        return self._filter_observer_layers(observer_layers_dict)
 
     def get_weight_scales(self, layer, weight_observer):
         assert layer.weight.dtype in [torch.bfloat16, torch.float8_e4m3fn]

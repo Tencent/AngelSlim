@@ -209,6 +209,17 @@ class BaseLLMModel(metaclass=ABCMeta):
     def get_observer_layers(self):
         pass
 
+    def _filter_observer_layers(self, layers):
+        """Keep candidate layers whose names contain all configured fragments."""
+        fragments = self.quant_config.custom_observe_layers_names
+        if fragments == "default" or not fragments:
+            return layers
+        return {
+            name: module
+            for name, module in layers.items()
+            if all(fragment in name for fragment in fragments)
+        }
+
     @abstractmethod
     def get_save_func(self):
         pass
