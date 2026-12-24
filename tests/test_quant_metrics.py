@@ -18,6 +18,23 @@ def test_loss_filter_excludes_ignored_next_token_labels(pad_token_id):
     torch.testing.assert_close(actual, expected)
 
 
+@pytest.mark.parametrize("flat_loss", [True, False])
+def test_loss_filter_preserves_order_for_strided_batches(flat_loss):
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=0))
+    labels = torch.tensor([[9, 1, 2, 0], [9, 3, -100, 4]])[:, 1:]
+    losses = torch.arange(8.0, requires_grad=True)
+    loss = losses.view(2, 4)[:, :-1]
+    assert not labels.is_contiguous()
+    assert not loss.is_contiguous()
+    if flat_loss:
+        loss = loss.flatten()
+
+    result = LossFilter(processor).filter_loss(loss, labels, custom_filter_tokens=[2])
+    torch.testing.assert_close(result, torch.tensor([0.0, 4.0, 6.0]))
+    result.sum().backward()
+    torch.testing.assert_close(losses.grad, torch.tensor([1.0, 0, 0, 0, 1, 0, 1, 0]))
+
+
 def test_loss_filter_reports_no_supervised_tokens():
     processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=0))
     labels = torch.tensor([[0, 151654, -100]])
