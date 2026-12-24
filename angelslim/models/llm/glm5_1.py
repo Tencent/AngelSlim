@@ -577,12 +577,7 @@ class GLM5_1(BaseLLMModel):
         ignore_layers = sorted(list(set(ignore_layers)))
         self.quant_config.quant_algo_info["ignore_layers"] = ignore_layers
 
-        if self.quant_config.custom_observe_layers_names != "default":
-            for custom_observe_name in self.quant_config.custom_observe_layers_names:
-                for default_name in list(observer_layers_dict.keys()):
-                    if custom_observe_name not in default_name:
-                        observer_layers_dict.pop(default_name)
-        return observer_layers_dict
+        return self._filter_observer_layers(observer_layers_dict)
 
     def get_parent_dict(self, observer_layers_dict):
         parent_mapping = {r"experts\.\d+": "experts"}

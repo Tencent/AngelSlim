@@ -47,12 +47,7 @@ class Llama(BaseLLMModel):
             for k, v in observer_layers_dict.items()
             if k.startswith(self.block_name) and k.split(".")[-2] + "." + k.split(".")[-1] in names
         }
-        if self.quant_config.custom_observe_layers_names != "default":
-            for custom_observe_name in self.quant_config.custom_observe_layers_names:
-                for default_name in observer_layers_dict.keys():
-                    if custom_observe_name not in default_name:
-                        observer_layers_dict.pop(default_name)
-        return observer_layers_dict
+        return self._filter_observer_layers(observer_layers_dict)
 
     def get_save_func(self):
         if self.deploy_backend in ["vllm", "huggingface"]:
