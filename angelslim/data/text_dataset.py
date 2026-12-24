@@ -220,11 +220,11 @@ class TextDataset(BaseDataset):
                 )
 
                 # Legacy branch: thinking-style data without a chat template.
-                thinking_data = any(
-                    m["role"] == "assistant"
-                    and "<think>" in m.get("content", "")
-                    and "</think>" in m.get("content", "")
-                    for m in messages
+                # It can only join plain text, so records with an assistant
+                # turn whose content is null (a tool call) keep the template.
+                replies = [m.get("content") for m in messages if m["role"] == "assistant"]
+                thinking_data = None not in replies and any(
+                    "<think>" in reply and "</think>" in reply for reply in replies
                 )
                 if thinking_data:
                     bos = self.processor.bos_token or ""
