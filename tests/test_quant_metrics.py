@@ -1,6 +1,28 @@
-import torch
+from types import SimpleNamespace
 
-from angelslim.compressor.quant.core.metrics import mse_loss, snr_loss
+import pytest
+import torch
+import torch.nn.functional as F
+
+from angelslim.compressor.quant.core.metrics import LossFilter, mse_loss, snr_loss
+
+
+@pytest.mark.parametrize("pad_token_id", [0, None])
+def test_loss_filter_excludes_ignored_next_token_labels(pad_token_id):
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=pad_token_id))
+    labels = torch.tensor([[1, 2, 0, -100]])
+    logits = torch.tensor([[1.0, 0, 0], [0, 2.0, 0], [1.0, 0, 0], [0, 0, 0]])
+    loss = F.cross_entropy(logits, labels.flatten(), reduction="none")
+    actual = LossFilter(processor).filter_loss(loss, labels, custom_filter_tokens=[2])
+    expected = loss[[0]] if pad_token_id == 0 else loss[[0, 2]]
+    torch.testing.assert_close(actual, expected)
+
+
+def test_loss_filter_reports_no_supervised_tokens():
+    processor = SimpleNamespace(tokenizer=SimpleNamespace(pad_token_id=0))
+    labels = torch.tensor([[0, 151654, -100]])
+    with pytest.raises(ValueError, match="All tokens"):
+        LossFilter(processor).filter_loss(torch.zeros(3), labels, model_type="QwenVL")
 
 
 def test_mse_half_outlier_does_not_overflow_before_averaging():
