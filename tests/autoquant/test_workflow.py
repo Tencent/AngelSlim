@@ -21,7 +21,7 @@ import yaml
 from evaluation import local_lmeval as tasks
 from evaluation.data_utils import model_id, read_json, write_json
 from tools.autoquant import expctl, track
-from tools.autoquant.benchmarks import results, run
+from tools.autoquant.benchmarks import run
 from tools.autoquant.judger import execution
 from tools.autoquant.judger.metrics import TIE_BREAK
 
@@ -75,9 +75,8 @@ class EntryPointTests(unittest.TestCase):
         self.assertTrue(metadata["name"])
         self.assertTrue(metadata["description"])
         docs = list((ROOT / "tools/autoquant").rglob("*.md"))
-        docs.extend(
-            ROOT / "dataset" / p for p in ("README.md", "NOTICE.md", "apex_2025/README.md")
-        )
+        docs.append(ROOT / "dataset/README.md")
+        docs.extend((ROOT / "dataset").glob("*/README.md"))
         docs.append(ROOT / "evaluation/README.md")
         docs.extend(folder.rglob("*.md"))
         for doc in docs:
@@ -128,15 +127,7 @@ class EntryPointTests(unittest.TestCase):
     def test_cli_help_works_outside_the_checkout(self):
         tools = ["check_runtime", "expctl", "track"]
         tools.extend(
-            f"quant/{name}"
-            for name in (
-                "check_calib_data",
-                "genconfig",
-                "mix_calib_quota",
-                "prepare",
-                "run_ptq",
-                "splice",
-            )
+            f"quant/{name}" for name in ("calib_data", "genconfig", "prepare", "run_ptq", "splice")
         )
         tools.extend(
             f"judger/{name}" for name in ("build_val_set", "kl_score", "report", "gen_sensitivity")
@@ -238,23 +229,23 @@ class BenchmarkTests(unittest.TestCase):
             "baseline": False,
             "tasks": tasks.extract(evaluation(0.80, 0.26), self.specs),
         }
-        self.assertEqual(results.compare(base, test)[0], "pass")
+        self.assertEqual(track.compare(base, test)[0], "pass")
         test["tasks"]["other"]["score"] = 0.27
-        self.assertEqual(results.compare(base, test)[0], "fail")
+        self.assertEqual(track.compare(base, test)[0], "fail")
         test["tasks"]["other"]["score"] = 0.23
         base["tasks"]["qa"]["allowed_drop"] = test["tasks"]["qa"]["allowed_drop"] = None
-        status, details = results.compare(base, test)
+        status, details = track.compare(base, test)
         self.assertEqual(status, "unassessed")
         self.assertAlmostEqual(details["qa"]["delta"], -2)
         for key in ("version", "n", "sample_hash", "scale", "metric", "allowed_drop"):
             bad = copy.deepcopy(test)
             bad["tasks"]["qa"][key] = "changed"
             with self.subTest(key=key), self.assertRaises(ValueError):
-                results.compare(base, bad)
+                track.compare(base, bad)
         with self.assertRaisesRegex(ValueError, "protocol"):
-            results.compare(base, {**test, "protocol": {"limit": 3}})
+            track.compare(base, {**test, "protocol": {"limit": 3}})
         with self.assertRaisesRegex(ValueError, "missing benchmark"):
-            results.compare(base, {**test, "tasks": {}})
+            track.compare(base, {**test, "tasks": {}})
 
     def test_invalid_task_inputs_are_not_scores(self):
         for bad in (None, float("nan"), True):

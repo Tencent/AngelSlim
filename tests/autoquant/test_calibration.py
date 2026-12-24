@@ -20,13 +20,7 @@ from angelslim.compressor.quant.vllm_calib import hessian_collect, llm
 from tools.autoquant.check_runtime import inspect_config
 from tools.autoquant.judger import engine
 from tools.autoquant.judger.emulation import LinearQDQWorker
-from tools.autoquant.quant import (
-    check_calib_data,
-    genconfig,
-    mix_calib_quota,
-    prepare,
-    run_ptq,
-)
+from tools.autoquant.quant import calib_data, genconfig, prepare, run_ptq
 from tools.autoquant.quant.adapters import hy4
 
 
@@ -63,7 +57,7 @@ class CalibrationTest(unittest.TestCase):
         return list(prepare.jsonl(self.out))
 
     def test_defaults_and_lossless_chunking(self):
-        text = "ab猫🙂cd猫xy"
+        text = "ab€🙂cd€xy"
         rows = [{"text": text}, {"text": "end"}]
         whole = self.render(rows, "--ctx", "7", hf=False)
         self.assertEqual([r["applied_message"] for r in whole], [text, "end"])
@@ -79,10 +73,10 @@ class CalibrationTest(unittest.TestCase):
         self.assertTrue(all(len(p.encode()) <= 7 for p in parts))
 
     def test_explicit_utf8_safe_cuts(self):
-        rows = [{"text": "你🙂middle🙂好"}]
+        rows = [{"text": "€🙂middle🙂★"}]
         for mode, strategy, expected in (
-            ("whole", "head", "你🙂mid"),
-            ("mixed", "keep-tail", "你🙂好"),
+            ("whole", "head", "€🙂mid"),
+            ("mixed", "keep-tail", "€🙂★"),
         ):
             with self.subTest(strategy=strategy):
                 (row,) = self.render(rows, "--ctx", "10", "--mode", mode, "--truncate", strategy)
@@ -115,7 +109,7 @@ class CalibrationTest(unittest.TestCase):
 
     def test_mixed_preserves_order_sources_and_last_partial_pack(self):
         rows = [
-            {"source": "a", "text": "中"},
+            {"source": "a", "text": "€"},
             {"source": "a", "input": "x", "output": "y"},
             {"data_source": "b", "text": "b"},
             {"topic": "a", "text": "xy"},
@@ -127,7 +121,7 @@ class CalibrationTest(unittest.TestCase):
         result = self.render(rows, "--mode", "mixed", "--ctx", "8", "--truncate", "keep-tail")
         self.assertEqual(
             [r["applied_message"] for r in result],
-            ["中\nxy", "b", "xy", "HEADTAIL", "🙂\nend", "z"],
+            ["€\nxy", "b", "xy", "HEADTAIL", "🙂\nend", "z"],
         )
         ids = [key for r in result for key in r.get("packed_ids", [r["id"]])]
         self.assertEqual(ids, [f"{i}:0" for i in range(len(rows))])
@@ -138,7 +132,7 @@ class CalibrationTest(unittest.TestCase):
             "  - {src: prepared.jsonl, n: 1, where: {source: b}}\n"
             "  - {src: prepared.jsonl, n: 2, where: {source: a}}\n"
         )
-        mixed = list(mix_calib_quota.mix(spec, self.root / "mixed.jsonl"))
+        mixed = list(calib_data.mix(spec, self.root / "mixed.jsonl"))
         self.assertEqual(sorted(r["source"] for r in mixed), ["a", "a", "b"])
 
         rows = [{"source": 0, "text": "left"}, {"text": "right"}]
@@ -239,7 +233,7 @@ class HY4TextTests(unittest.TestCase):
         (self.model / "test.safetensors").touch()
         with (
             patch.object(genconfig, "model_keys", return_value=index),
-            patch.object(check_calib_data, "load_tokenizer", return_value=ByteTokenizer()),
+            patch.object(calib_data, "load_tokenizer", return_value=ByteTokenizer()),
         ):
             result = run_ptq.preflight(path, False)
         self.assertEqual(path.read_bytes(), before)
@@ -478,9 +472,7 @@ class HY4TextTests(unittest.TestCase):
         self.assertEqual(set(hits), {"linear_mxfp8", "moe_fp8"})
         self.assertEqual((routed, fallback), ({1}, set()))
         with self.assertRaisesRegex(ValueError, "require-images"):
-            check_calib_data.check_config(
-                cfg, require_images=True, requirements=("vllm", True, False)
-            )
+            calib_data.check_config(cfg, require_images=True, requirements=("vllm", True, False))
         with patch.dict(args, enable_mtp=True), self.assertRaisesRegex(ValueError, "without MTP"):
             genconfig.verify(cfg, self.index)
         with (

@@ -27,10 +27,8 @@ from evaluation import vllm_options
 from evaluation.data_utils import read_json, write_json
 from tools.autoquant import expctl
 from tools.autoquant.judger import execution, gen_sensitivity, metrics
-from tools.autoquant.quant import genconfig, prepare, run_ptq, splice
+from tools.autoquant.quant import calib_data, genconfig, prepare, run_ptq, splice
 from tools.autoquant.quant.adapters import detect
-from tools.autoquant.quant.check_calib_data import check
-from tools.autoquant.quant.mix_calib_quota import mix
 from tools.autoquant.track import snapshot
 
 GLM_MXFP8 = "configs/glm5/ptq/mixed/glm5_mxfp8.yaml"
@@ -126,12 +124,14 @@ class TestCalibration(LocalRun):
         ]
         spec = write_yaml(self.run / "mix.yaml", {"picks": picks, "seed": 1})
         mixed = self.run / "mixed.jsonl"
-        prepare.write_jsonl(mixed, mix(spec, mixed))
+        self.cli(calib_data, "mix", "-c", spec, "--out", mixed)
         self.assertEqual(len({r["id"] for r in prepare.jsonl(mixed)}), 3)
-        self.assertEqual(check(mixed, self.model, 32)["sources"], {"text": 2, "other": 1})
-        with self.assertRaisesRegex(ValueError, "no row contains an image"):
-            check(mixed, self.model, 32, require_images=True)
-        self.assertRaisesRegex(ValueError, "tokens", check, mixed, self.model, 16)
+        args = ["check", "--data", mixed, "--hf", self.model, "--ctx"]
+        summary = json.loads(self.cli(calib_data, *args, 32))
+        self.assertEqual(summary["sources"], {"text": 2, "other": 1})
+        self.cli(calib_data, *args, 32, "--require-images", error="no row contains an image")
+        self.cli(calib_data, *args, 16, error="tokens")
+        self.cli(calib_data, "check", "--data", mixed, error="give --hf")
 
     def test_local_hf_dataset_chunking_and_image_guard(self):
         from datasets import Dataset
@@ -139,11 +139,13 @@ class TestCalibration(LocalRun):
         source = self.run / "local-dataset"
         Dataset.from_dict({"text": ["a b " * 17]}).save_to_disk(str(source))
         self.prepare("--dataset", source, "--mode", "chunked", "--ctx", 24)
-        summary = check(self.rows, self.model, 24)
+        summary = calib_data.check(self.rows, self.model, 24)
         self.assertEqual((summary["rows"], summary["max_tokens"]), (2, 17))
         bad = {"applied_message": "a b " * 10, "images": ["no-pad.png"]}
         self.rows.write_text(json.dumps(bad))
-        self.assertRaisesRegex(ValueError, "image pads", check, self.rows, self.model, 24)
+        self.assertRaisesRegex(
+            ValueError, "image pads", calib_data.check, self.rows, self.model, 24
+        )
 
 
 class TestAutoquantProducer(LocalRun):
@@ -217,6 +219,9 @@ class TestAutoquantProducer(LocalRun):
         write_yaml(path, cfg)
         before = path.read_bytes()
         parsed, info = run_ptq.preflight(path, False)
+        self.assertEqual(
+            json.loads(self.cli(calib_data, "check", "-c", path)), info["inputs"]["data"]
+        )
         groups = parsed.compression_config.quantization.config_groups
         self.assertEqual(groups["attention"]["algorithm"], "rtn")
         self.assertEqual(info["variant"], "control")

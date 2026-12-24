@@ -15,12 +15,17 @@
 """AngelSlim model adapter for GLM-5 (``glm_moe_dsa``).
 
 GLM-5 combines a DeepSeek-V3.2-style MLA attention + DSA indexer with an
-MoE whose expert weights are stored as fused 3-D ``nn.Parameter``
+HYV3-style MoE whose expert weights are stored as fused 3-D ``nn.Parameter``
 tensors. This adapter targets **weight-only NVFP4-GPTQ quantization of the
 routed experts only** (gate/up/down per expert); attention, the DSA indexer,
 the router, shared experts, and the leading dense MLP layers are left intact.
 
-The input checkpoint is expected to be a plain **bf16** model.
+The input checkpoint is expected to be a plain **bf16** model
+
+The fused-expert linearization, the GPTQ-MoE token-routing hooks, and the
+optional expert-parallel streaming loader are lifted almost verbatim from
+``hunyuan_v3_moe.py`` because ``GlmMoeDsaNaiveMoe`` and ``HYV3Experts`` share
+an identical weight layout.
 """
 
 import gc
@@ -73,7 +78,7 @@ class GlmExpertsWithLinear(GlmMoeDsaNaiveMoe):
     ``nn.Linear`` modules so the standard quantisation pipeline can observe and
     quantise each expert projection.
 
-    Weight shape mapping:
+    Weight shape mapping (identical to HYV3):
         gate_up_proj : [num_experts, 2*intermediate_dim, hidden_dim]
             gate_up_proj[i] -> chunk(2, dim=0)
                 gate_proj[i].weight : [intermediate_dim, hidden_dim]

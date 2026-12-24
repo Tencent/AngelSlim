@@ -25,8 +25,7 @@ from evaluation.vllm_options import determinism  # noqa: E402
 from tools.autoquant import expctl  # noqa: E402
 from tools.autoquant.quant import genconfig, recipe  # noqa: E402
 from tools.autoquant.quant.adapters.base import EXPERT  # noqa: E402
-from tools.autoquant.quant.check_calib_data import check_config  # noqa: E402
-from tools.autoquant.quant.formats import PACKED_FIELDS  # noqa: E402
+from tools.autoquant.quant.calib_data import check_config  # noqa: E402
 
 
 def stage(run, name, status, note="", **paths):
@@ -234,7 +233,7 @@ def audit_records(spec, expected):
             if legacy:
                 continue  # legacy scales are named after the original weight key
             fmt = spec.config_groups[group]["format"]
-            fields = PACKED_FIELDS.get(fmt, ("weight", "weight_scale"))
+            fields = recipe.PACKED_FIELDS.get(fmt, ("weight", "weight_scale"))
             if any(f"{module}.{suffix}" not in rec["index"] for suffix in fields):
                 raise ValueError(f"incomplete {fmt} payload for {module}")
         for group, module, reason, n in rec["fallback"]:
@@ -288,7 +287,7 @@ def check_export(ckpt, manifest):
                 if match[2] is None:
                     raise ValueError(f"unsplit quantized expert: {key}")
                 fmt = manifest["expert_formats"].get(match[1])
-                fields = PACKED_FIELDS.get(fmt, ("weight", "weight_scale"))
+                fields = recipe.PACKED_FIELDS.get(fmt, ("weight", "weight_scale"))
                 if not fmt or any(f"{module}.{s}" not in index for s in fields):
                     raise ValueError(f"unexpected expert precision: {module}")
                 projections.setdefault((match[1], match[2]), set()).add(match[3])

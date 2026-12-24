@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # Copyright 2025 Tencent Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Validate actual PTQ inputs before allocating GPUs. Never fetch a model or image."""
+"""Mix prepared calibration samples or validate PTQ inputs before loading a model."""
 
 import argparse
 import hashlib
 import json
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import yaml
@@ -16,11 +17,73 @@ import yaml
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from tools.autoquant.quant.prepare import jsonl, load_tokenizer  # noqa: E402
+from tools.autoquant.quant.prepare import (  # noqa: E402
+    jsonl,
+    load_tokenizer,
+    sample,
+    save_image,
+    write_jsonl,
+)
 
 IMAGE_SPAN = re.compile(
     r"<｜hy_image▁start[^｜]*｜><｜hy_image▁pad[^｜]*｜><｜hy_image▁end[^｜]*｜>"
 )
+
+
+def matches(row, where):
+    for key, expected in where.items():
+        choices = expected if isinstance(expected, list) else [expected]
+        value = bool(row.get("images")) if key == "images" else row.get(key)
+        if value is None or not any(fnmatchcase(str(value), str(c)) for c in choices):
+            return False
+    return True
+
+
+def interleave(buckets):
+    """Keep prefixes representative even if a collector reaches its row limit early."""
+    sizes = [len(b) for b in buckets]
+    total = sum(sizes)
+    taken = [0] * len(sizes)
+    for k in range(1, total + 1):
+        i = max(
+            (j for j in range(len(sizes)) if taken[j] < sizes[j]),
+            key=lambda j: sizes[j] * k - taken[j] * total,
+        )
+        yield buckets[i][taken[i]]
+        taken[i] += 1
+
+
+def mix(spec_path, out):
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    used, buckets = defaultdict(set), []
+    for i, pick in enumerate(spec["picks"]):
+        path = (spec_path.parent / pick["src"]).resolve()
+        if path == out.resolve():
+            raise ValueError("mix output must differ from all sources")
+        count = pick["n"]
+        if not isinstance(count, int) or count < 0:
+            raise ValueError("picks[].n must be a nonnegative integer (0 = all)")
+        rows = (
+            (idx, row)
+            for idx, row in enumerate(jsonl(path))
+            if idx not in used[path] and matches(row, pick.get("where", {}))
+        )
+        bucket = []
+        for idx, row in sample(rows, count, spec.get("seed", 0) + i):
+            if not row.get("applied_message"):
+                raise ValueError(f"{path}: run tools/autoquant/quant/prepare.py first")
+            used[path].add(idx)
+            bucket.append((path, {**row, "source": pick.get("name") or row["source"]}))
+        if not bucket:
+            raise ValueError(f"no matching data for pick {i}: {path}")
+        buckets.append(bucket)
+
+    for path, row in interleave(buckets):
+        row["images"] = [
+            save_image(img, path.parent / "images", out.parent / "images")
+            for img in row.get("images", [])
+        ]
+        yield row
 
 
 def image_cost(processor, vision, path):
@@ -143,22 +206,35 @@ def check_config(config, require_images=False, requirements=None):
     )
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    src = parser.add_mutually_exclusive_group(required=True)
-    src.add_argument("-c", "--config", type=Path)
-    src.add_argument("--data", type=Path)
-    parser.add_argument("--hf", type=Path, help="local model (required with --data)")
-    parser.add_argument("--ctx", type=int, default=16384)
-    parser.add_argument("--max-images-per-prompt", type=int, default=4)
-    parser.add_argument("--vision-budget", type=int, default=8448)
-    parser.add_argument("--require-images", action="store_true")
-    args = parser.parse_args()
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    mixer = commands.add_parser("mix", help="Interleave prepared JSONL sources by quota")
+    mixer.add_argument("-c", "--spec", type=Path, required=True, help="source quotas in YAML")
+    mixer.add_argument("--out", type=Path, required=True, help="output JSONL")
+
+    checker = commands.add_parser("check", help="Validate calibration rows, tokens and images")
+    src = checker.add_mutually_exclusive_group(required=True)
+    src.add_argument("-c", "--config", type=Path, help="PTQ YAML")
+    src.add_argument("--data", type=Path, help="prepared JSONL")
+    checker.add_argument("--hf", type=Path, help="local model (required with --data)")
+    checker.add_argument("--ctx", type=int, default=16384)
+    checker.add_argument("--max-images-per-prompt", type=int, default=4)
+    checker.add_argument("--vision-budget", type=int, default=8448)
+    checker.add_argument("--require-images", action="store_true")
+
+    args = parser.parse_args(argv)
     try:
+        if args.command == "mix":
+            write_jsonl(args.out, mix(args.spec, args.out))
+            return
         if args.config:
             cfg = yaml.safe_load(args.config.read_text(encoding="utf-8"))
             summary = check_config(cfg, args.require_images)
-        elif args.hf:
+        else:
+            if not args.hf:
+                checker.error("give --hf with --data")
             summary = check(
                 args.data,
                 args.hf,
@@ -167,8 +243,6 @@ def main():
                 args.vision_budget,
                 require_images=args.require_images,
             )
-        else:
-            parser.error("give --hf with --data")
         print(json.dumps(summary, indent=2))
     except (OSError, ValueError, KeyError, yaml.YAMLError) as exc:
         parser.error(str(exc))

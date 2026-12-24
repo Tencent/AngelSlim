@@ -326,7 +326,8 @@ class Sensitivity(unittest.TestCase):
         md = self.work / "linear.md"
         md.write_text(
             "### reasoning\n| group | n | ΔFKL | Δflip |\n|---|---|---|---|\n"
-            "| attn | 2 | **-0.02 (-2.5)** | n/a |\n",
+            "| attn | 2 | **-0.02 (-2.5)** | n/a |\n"
+            "| mlp | 2 | Not measured | - |\n",
             encoding="utf-8",
         )
         gen_sensitivity.main(
@@ -344,6 +345,7 @@ class Sensitivity(unittest.TestCase):
         self.assertEqual(
             manual["tables"][0]["rows"][0], ["attn", 2, {"val": -0.02, "t": -2.5}, None]
         )
+        self.assertEqual(manual["tables"][0]["rows"][1], ["mlp", 2, None, None])
         md.write_text("### invalid\n|a|b|d|\n|---|---|---|\n|x|1|NaN|\n")
         with self.assertRaisesRegex(ValueError, "non-finite"):
             gen_sensitivity.import_linear_tables(md)

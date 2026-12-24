@@ -13,7 +13,7 @@ model with quantization disabled supplies the teacher logits.
 
 - Models: Qwen3-MoE (`model_type: qwen3_moe`) and HunYuan-3
   (`model_type: hy_v3`).
-- Formats: choose a recipe from the configuration directory for the target model.
+- Formats: `nvfp4`, `nvfp4a16`, `w4a16`, `w8a8`, `fp8`, and `w4afp8`.
 - Parallelism: TP, EP, CP, SP, and DP. Pipeline parallelism must remain `1`.
 - Output: per-rank scale checkpoints and `angelslim_config.json`.
 - Deployment export is intentionally not part of this integration stage.
@@ -33,7 +33,7 @@ pip install -e ".[mcore-qad]"
 ```
 
 The reference environment uses PyTorch 2.10, Megatron-Core 0.18, Transformer
-Engine 2.16 or newer, and GPUs with NVLink.
+Engine 2.16 or newer, and H100 GPUs with NVLink.
 
 ## Megatron Checkpoint Preparation
 
@@ -56,16 +56,16 @@ model cannot be constructed on one GPU.
 
 ## Train from YAML
 
-Select a YAML for the target model and update its local paths:
+Update one of the supplied examples:
 
-- `configs/qwen3/mcore_qad/`
-- `configs/Hy3/mcore_qad/`
+- `configs/qwen3/mcore_qad/qwen3_moe_nvfp4.yaml`
+- `configs/Hy3/mcore_qad/hy_v3_w4a16.yaml`
 
 Then launch with `torchrun`:
 
 ```bash
-CONFIG=/path/to/selected.yaml
-torchrun --nproc_per_node=8 tools/run.py -c "$CONFIG"
+torchrun --nproc_per_node=8 tools/run.py \
+  -c configs/qwen3/mcore_qad/qwen3_moe_nvfp4.yaml
 ```
 
 The `torchrun` world size must be compatible with the TP, CP, and EP values in
@@ -73,7 +73,7 @@ the YAML. These MoE models require SP whenever TP is greater than one (and SP is
 invalid with TP=1). CP requires `seq_len` to be divisible by
 `2 * context_parallel`, and top-k distillation currently requires TP=1.
 
-Example backend settings (keep the format appropriate for your selected recipe):
+The main backend section is:
 
 ```yaml
 compression:
@@ -81,7 +81,7 @@ compression:
   MCoreQAD:
     checkpoint_path: /path/to/mcore-checkpoint
     checkpoint_conversion_cpu: false
-    format: fp8
+    format: nvfp4
     lm_weight: 1.0
     distill_weight: 1.0
     distill_type: cakld

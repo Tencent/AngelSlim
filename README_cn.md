@@ -94,7 +94,7 @@
           <li><a href="https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3">FP8-Static/Dynamic</a></li>
           <li><a href="https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3">INT8-Dynamic</a></li>
           <li><a href="https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3">INT4-GPTQ/AWQ/GPTAQ</a></li>
-          <li><a href="configs/qwen3/">Qwen3 低精度配方</a></li>
+          <li><a href="https://github.com/Tencent/AngelSlim/tree/d55b06aeffc53e31f485044c5026e754f4e27b74/configs/qwen3/nvfp4">NVFP4</a></li>
           <li><a href="https://angelslim.readthedocs.io/zh-cn/latest/features/quantization/fp8_lepto.html">LeptoQuant</a></li>
           <li><a href="https://github.com/Tencent/AngelSlim/tree/tequila/TernaryQuant">Tequila</a> | <a href="https://github.com/Tencent/AngelSlim/tree/sherry/Sherry">Sherry</a></li>
         </ul>
@@ -306,9 +306,6 @@ pip install mooncake-transfer-engine
 更多细节请参考 [AngelSpec](https://arxiv.org/abs/2607.25852) 与 [DFly2](https://arxiv.org/abs/2611.34776) 技术报告、[AngelSpec 文档](https://angelspec.readthedocs.io/)、[AngelSpec README](https://github.com/Tencent/AngelSpec/blob/main/README.md) 与 [Hugging Face 权重](https://huggingface.co/collections/AngelSlim/angelspec)。
 
 #### 2.2 LLM/VLM模型量化
-比较 Qwen、GLM 或 HY4 的多套 PTQ 配方，请看 [AutoQuant 中文导读](tools/autoquant/README_cn.md)。
-可由 Agent 按[量化搜索流程](skills/quant-search/SKILL.md)设计候选，也可直接运行本地命令完成校准、导出、KL 打分和下游评测。
-
 完成安装`AngelSlim`后，您可以通过以下脚本快速开始，完成`Qwen3-1.7B`模型的静态`FP8`量化：
 
 1、一键式启动

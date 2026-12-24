@@ -1,6 +1,6 @@
 # Local AutoQuant for Qwen, GLM and HY4
 
-[中文导读](README_cn.md) · [Installation](#pure-open-source-install-check) ·
+[Chinese guide](README_cn.md) · [Installation](#pure-open-source-install-check) ·
 [Qwen3 Dense](#qwen3-dense-example) · [HY V4 text only](#hy-v4-vl-text-only) ·
 [Offline tests](#offline-tests)
 
@@ -60,7 +60,7 @@ image calibration is supported here. All paths produce `<save_root>/<variant>/ou
   local processor and Pillow. The benchmark runner uses `lm_eval`. SymPy backs the optional
   `math_boxed` grader. Follow the [preparation instructions](../../evaluation/README.md#prepare-local-tasks)
   for the [evaluation datasets](../../dataset/README.md#evaluation-datasets). Apex is local-only,
-  and AA-LCR requires separate source documents. Respect the [data licenses](../../dataset/NOTICE.md).
+  and AA-LCR requires separate source documents. Respect the [data licenses](../../dataset/README.md#sources-and-licenses).
 - Keep calibration, KL validation and downstream evaluation data separate. For the first run use
   small, disjoint local files. Do not put results or private samples in the source tree outside
   the ignored `runs/` directory.
@@ -229,7 +229,7 @@ or `mixed` require an explicit `--truncate head` or `--truncate keep-tail` to di
 content; `chunked` preserves long text without merging examples. Large windows and
 unlimited collection are search options, not defaults. The validation file accepts text,
 messages or `input_ids`, with optional `source` and `id`.
-See [calibration data and cache reuse](../../skills/quant-search/SKILL.md#3-跑量化).
+See [calibration data and cache reuse](../../skills/quant-search/SKILL.md#3-run-quantization).
 The dry run checks routing and any required input data. It does not run vLLM or prove GPU fit.
 For data-free recipes skip `prepare.py` and `--data`. For a native PTQ example, set
 `TEMPLATE=configs/qwen3/ptq/int4_gptq/qwen3-0_6b_int4_gptq.yaml` **before**
@@ -292,7 +292,7 @@ python3 "$AQ/judger/report.py" --kl-dir "$RUN_DIR/kl" --baseline anchor --per-so
 ```
 
 The anchor is a smoke test, not a full search. Use
-[layer scans and controlled fallbacks](../../skills/quant-search/SKILL.md#12-敏感层分析)
+[layer scans and controlled fallbacks](../../skills/quant-search/SKILL.md#12-layer-sensitivity)
 to expand the experiment. Use `--resume` for interrupted runs with unchanged inputs.
 
 ### 4. Evaluate shortlisted variants and report
@@ -313,7 +313,7 @@ Check `actual_kernels`, not just the requested flags. Plan the next round from t
 metrics and measured task losses. Record the decision before generating additional variants;
 keep the other settings fixed and use fresh names. For a separate final test, lock the
 selection and run the [holdout gate](benchmarks/README.md).
-Use the [decision rules](../../skills/quant-search/SKILL.md#71-准出判定) before recommending
+Use the [decision rules](../../skills/quant-search/SKILL.md#71-acceptance-criteria) before recommending
 a checkpoint. For a passing finalist, run `"${ctl[@]}" card "$v" --note "$evidence"` with
 your measured performance, selection rationale, reproduction steps and limitations. This writes
 `<variant>/model_card.md` locally and never publishes anything. Keep `runs/MEMORY.md` and

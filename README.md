@@ -96,8 +96,8 @@ A more accessible, comprehensive, and efficient toolkit for large model compress
           <li><a href="https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3">FP8-Static/Dynamic</a></li>
           <li><a href="https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3">INT8-Dynamic</a></li>
           <li><a href="https://github.com/Tencent/AngelSlim/tree/main/configs/qwen3">INT4-GPTQ/AWQ/GPTAQ</a></li>
-          <li><a href="configs/qwen3/">Qwen3 low-precision recipes</a></li>
-          <li><a href="docs/source/features/quantization/focus_fp4.md">FOCUS FP4</a></li>
+          <li><a href="https://github.com/Tencent/AngelSlim/tree/d55b06aeffc53e31f485044c5026e754f4e27b74/configs/qwen3/nvfp4">NVFP4</a></li>
+          <li><a href="docs/source/features/quantization/focus_fp4.md">FOCUS FP4 (MXFP4/NVFP4)</a></li>
           <li><a href="https://angelslim.readthedocs.io/zh-cn/latest/features/quantization/fp8_lepto.html">LeptoQuant</a></li>
           <li><a href="https://github.com/Tencent/AngelSlim/tree/tequila/TernaryQuant">Tequila</a> | <a href="https://github.com/Tencent/AngelSlim/tree/sherry/Sherry">Sherry</a></li>
         </ul>
@@ -308,10 +308,6 @@ pip install mooncake-transfer-engine
 For more details, see the [AngelSpec](https://arxiv.org/abs/2607.25852) and [DFly2](https://arxiv.org/abs/2611.34776) technical reports, [AngelSpec docs](https://angelspec.readthedocs.io/), [AngelSpec README](https://github.com/Tencent/AngelSpec/blob/main/README.md), and [Hugging Face weights](https://huggingface.co/collections/AngelSlim/angelspec).
 
 #### 2.2 LLM/VLM/Audio Model Quantization
-
-To compare local PTQ recipes for Qwen, GLM or HY4, see [AutoQuant](tools/autoquant/README.md).
-It includes a [search skill](skills/quant-search/SKILL.md) and standalone CLIs for calibration,
-checkpoint export, KL scoring and downstream evaluation.
 
 After installing `AngelSlim`, you can launch static FP8 quantization for the Qwen3-1.7B model with the following one-command script:
 

@@ -18,9 +18,9 @@ if not __package__:
 
 from tools.autoquant.expctl import variant_name  # noqa: E402
 from tools.autoquant.quant.adapters.base import EXPERT, TRUNK  # noqa: E402
-from tools.autoquant.quant.formats import PACKED_FIELDS  # noqa: E402
 from tools.autoquant.quant.recipe import (  # noqa: E402
     CALIB_ARGS,
+    PACKED_FIELDS,
     allowed,
     calibration,
     calibration_args,

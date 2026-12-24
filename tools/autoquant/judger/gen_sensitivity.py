@@ -39,7 +39,9 @@ def _layer_changes(name, variants, configs, group):
 
 def _measurement(cell):
     """Parse a legacy 'delta (t)' cell; unavailable measurements stay missing."""
-    if cell.lower() in {"", "-", "—", "n/a"} or cell.startswith("测不到"):
+    # Older tables use a Chinese prefix for "not measured".
+    missing = ("not measured", "\u6d4b\u4e0d\u5230")
+    if cell.lower() in {"", "-", "—", "n/a"} or cell.lower().startswith(missing):
         return None
     value, sep, tail = cell.partition("(")
     if sep and not tail.endswith(")"):

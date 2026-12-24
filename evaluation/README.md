@@ -4,13 +4,13 @@
   and [result merger](longbench_lmeval_merge.py).
 - **Sparse models**: [benchmark](sparse_benchmark.py) and [launcher](run_sparse_benchmark.sh).
 - **Local tasks**: [scoring](#local-scoring) or [answer generation](#answer-generation).
-  See the [dataset inventory](../dataset/README.md#evaluation-datasets) and [licenses](../dataset/NOTICE.md).
+  See the [dataset inventory](../dataset/README.md#evaluation-datasets) and [licenses](../dataset/README.md#sources-and-licenses).
 
 ## Prepare local tasks
 
 Run from the repository root. Use the dataset-specific instructions for
-[Apex](../dataset/apex_2025/README.md), [AA-LCR](../dataset/aa_lcr/README.md) and
-[MRCR](../dataset/mrcr/README.md). For ARC-Challenge and MMLU-Pro, use a local tokenizer
+[Apex](../dataset/README.md#apex-2025), [AA-LCR](../dataset/README.md#aa-lcr) and
+[MRCR](../dataset/README.md#mrcr). For ARC-Challenge and MMLU-Pro, use a local tokenizer
 to render the validation questions once:
 
 ```bash
@@ -81,7 +81,7 @@ own splits, filters and grading; choose an individual leaf task and exact metric
   actions score zero.
 - `mrcr` checks the exact prefix, then scores similarity on the remaining text.
   Report the needle count, length source, bins and sample counts using the
-  [MRCR conventions](../dataset/mrcr/README.md#length-bins).
+  [MRCR conventions](../dataset/README.md#mrcr).
 
 Use `exact_match,none` for the first four graders, `pencil_board,none` for board
 replay and `mrcr,none` for MRCR. Other than `exact_match`, the default stop list
@@ -134,7 +134,7 @@ python3 evaluation/prepare_eval_data.py critpt-pack --templates "$PACK/templates
   --model my-local-checkpoint
 ```
 
-For [AA-LCR](../dataset/aa_lcr/README.md), use its `prompts.jsonl` instead and match
+For [AA-LCR](../dataset/README.md#aa-lcr), use its `prompts.jsonl` instead and match
 responses to `gold.jsonl` by ID for external grading. Set `--max-model-len` to cover
 the rendered input and output allowance. Only use `--qwen3-yarn` for a compatible,
 unscaled Qwen3 checkpoint that needs the 4× context extension. Keep the same

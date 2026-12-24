@@ -6,14 +6,14 @@ from [KL validation](../judger/README.md).
 
 The [evaluation package](../../../evaluation/local_lmeval.py) owns task loading, grading
 and per-subject or length-bucket scores. AutoQuant selects the runtime, records the paired
-protocol and applies [drop budgets](results.py) when tracking candidates.
+protocol and applies [drop budgets](../track.py) when tracking candidates.
 
 ## Dataset inventory
 
 - [Dataset inventory](../../../dataset/README.md#evaluation-datasets) and
-  [source revisions and licenses](../../../dataset/NOTICE.md).
-- Long-context data preparation: [AA-LCR](../../../dataset/aa_lcr/README.md)
-  and [MRCR](../../../dataset/mrcr/README.md).
+  [source revisions and licenses](../../../dataset/README.md#sources-and-licenses).
+- Long-context data preparation: [AA-LCR](../../../dataset/README.md#aa-lcr)
+  and [MRCR](../../../dataset/README.md#mrcr).
 - [Benchmark evaluation](../../../evaluation/README.md): graders, optional
   dependencies and answer generation for AA-LCR and CritPt.
 - [Choosing tasks](../../../evaluation/README.md#choosing-non-agent-tasks-for-quantization): match tasks to the workload and keep final tests separate.
@@ -162,7 +162,7 @@ choices=(python3 "$AQ/benchmarks/run.py" --config "$HOLD/choices.yaml" \
 "${choices[@]}" --variant "$v" --model "$RUN_DIR/checkpoints/$v/out" "${kernels[@]}"
 ```
 
-For [prepared MRCR](../../../dataset/mrcr/README.md), save `mrcr.yaml` next to
+For [prepared MRCR](../../../dataset/README.md#mrcr), save `mrcr.yaml` next to
 `mrcr.jsonl`, using the same generation allowance and context as in preparation:
 
 ```yaml

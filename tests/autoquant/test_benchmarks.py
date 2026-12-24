@@ -309,7 +309,7 @@ class AALCRTests(BenchmarkFiles):
         self.aa += ["--documents", str(self.docs)]
 
     def test_aa_exact_template_order_and_separate_gold(self):
-        body = "文" * 300000 + " END"
+        body = "€" * 300000 + " END"
         (self.folder / "z.txt").write_text(body, encoding="utf-8")
         row = dict(self.question, id="wrong", prompt="GOLD_ONLY")
         self.write_rows(dict(row, data_source_filenames="z.txt;a.txt"))

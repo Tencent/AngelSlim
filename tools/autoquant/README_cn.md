@@ -82,7 +82,7 @@ python3 "$AQ/quant/run_ptq.py" --dry-run \
    [genconfig.py](quant/genconfig.py) 可从模板生成一份或多份 `configs/<候选>.yaml`；
    [recipe.py](quant/recipe.py) 核对实际路由、采集过滤器和专家回退预算。
 2. **校准与导出**：[prepare.py](quant/prepare.py) 负责渲染和切分，
-   [mix_calib_quota.py](quant/mix_calib_quota.py) 交错混合来源。
+   [calib_data.py](quant/calib_data.py) 用 `mix` 按配额混合来源，用 `check` 验证校准输入。
    [run_ptq.py](quant/run_ptq.py) 校验数据、管理统计缓存并执行导出。
    对照 `<候选>/manifest.json` 的 `group_hits`、`quantized_tensors`（如有）、
    `gptq_fallbacks` 和 `ckpt_id`，确认 `checkpoints/<候选>/out/` 是实际产物。

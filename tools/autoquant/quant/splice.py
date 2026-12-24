@@ -16,8 +16,8 @@ if not __package__:
 
 from evaluation.data_utils import model_id, read_json, write_json  # noqa: E402
 from tools.autoquant.quant.adapters import detect  # noqa: E402
-from tools.autoquant.quant.formats import PACKED_FIELDS  # noqa: E402
 from tools.autoquant.quant.genconfig import layers  # noqa: E402
+from tools.autoquant.quant.recipe import PACKED_FIELDS  # noqa: E402
 
 INDEX = "model.safetensors.index.json"
 EXPERT_KEY = re.compile(
