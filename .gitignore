@@ -20,6 +20,10 @@ logs*/
 outs/
 wandb/
 tools/results/
+/runs/
+/local-data/
+# Keep locally imported Apex questions out of Git.
+/dataset/apex_2025/question.jsonl
 __pycache__/outputs/
 __pycache__/
 

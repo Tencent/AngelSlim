@@ -1,0 +1,46 @@
+# GLM-5 and GLM-4 MoE: FP8 RTN linears and NVFP4 GPTQ routed experts.
+# AutoQuant excludes flat draft blocks using num_hidden_layers.
+global:
+  save_path: /path/to/variant
+
+model:
+  name: GLM5
+  model_path: /path/to/bf16
+
+dataset:
+  name: TextDataset
+  data_path: /path/to/ptq_data.jsonl
+  max_seq_length: 2048
+  num_samples: 0
+
+compression:
+  name: PTQWeightOnly
+  calibrate:
+    backend: vllm
+    tp_size: 8
+    max_num_seqs: 2
+    distributed_executor_backend: mp
+    args:
+      gpu_memory_utilization: 0.65
+      max_num_batched_tokens: 2048
+      # genconfig derives the hook filter from the active groups and HF index.
+  quantization:
+    name: mixed
+    save_name: compressed-tensors
+    num_workers: 8
+    config_groups:
+      nvfp4_moe:
+        format: nvfp4
+        algorithm: gptq
+        targets:
+          - 're:model\.layers\.\d+\.mlp\.experts\.(?:gate_up|down)_proj$'
+          - 're:model\.layers\.\d+\.mlp\.experts\.\d+\.(?:gate|up|down)_proj$'
+      fp8_dense:
+        format: fp8_block
+        block_size: [128, 128]
+        algorithm: rtn
+        targets:
+          - 're:model\.layers\.\d+\.self_attn\.(?:q|k|v|o|q_a|q_b|kv_b)_proj$'
+          - 're:model\.layers\.\d+\.self_attn\.kv_a_proj_with_mqa$'
+          - 're:model\.layers\.\d+\.mlp\.(?:shared_experts\.)?(?:gate|up|down)_proj$'
+    ignore_layers: [lm_head]

@@ -94,8 +94,8 @@ def smoothing_options(config):
     )
 
 
-def hessian_modules(spec):
-    """Collect only GPTQ targets, with the collector's fused/runtime names."""
+def hessian_modules(spec, *, include_act_stats=False):
+    """Collect GPTQ targets and, if sharing hooks, RTN targets that need input scales."""
     from ..modules.gptq.hessian_store import _FUSED
     from .convert import Layout, Router, build_groups, ckpt_keys, module_name
 
@@ -104,7 +104,9 @@ def hessian_modules(spec):
     for key in ckpt_keys(spec.model_path):
         name = module_name(key)
         group = router.route(name)
-        if group is None or group.algorithm != "gptq":
+        if group is None or not (
+            group.algorithm == "gptq" or (include_act_stats and group.fmt.needs_act_stats)
+        ):
             continue
         runtime = layout.runtime_name(name)
         parent, _, leaf = runtime.rpartition(".")
@@ -173,6 +175,13 @@ def needs_hessian(quant):
     return any(g.algorithm == "gptq" for g in groups)
 
 
+def needs_moe_stats(config_groups):
+    """Only schemes consuming expert input scales require MoE statistics."""
+    from .formats import FORMATS
+
+    return any(FORMATS[g["format"]].needs_act_stats for g in config_groups.values())
+
+
 def spec_from_config(config):
     quant = config.compression_config.quantization
     calib = config.compression_config.calibrate
@@ -218,23 +227,32 @@ def spec_from_config(config):
     return spec
 
 
-def run_calibration(config, config_path):
+def run_calibration(config, config_path, *, model_check=None):
     """Stage 1: one vLLM forward collecting MoE absmax, plus Hessians when GPTQ needs them.
-    GPTQ runs vllm_calib.hessian_collect, RTN the lighter vllm_calib.calibrate."""
+    GPTQ runs vllm_calib.hessian_collect, RTN the lighter vllm_calib.calibrate.
+    The launcher can supply a trusted ``module:function`` check, never taken from YAML."""
     calib = config.compression_config.calibrate
     if calib is None or calib.backend != "vllm":
         print("calib stage: no compression.calibrate with backend vllm, skipping")
         return
     dirs = default_run_dirs(config.global_config.save_path)
     stats_dir = calib.stats_dir or dirs["stats_dir"]
-    hessian_dir = calib.hessian_dir or (
-        dirs["hessian_dir"] if needs_hessian(config.compression_config.quantization) else None
-    )
+    quant = config.compression_config.quantization
+    hessian_dir = calib.hessian_dir or (dirs["hessian_dir"] if needs_hessian(quant) else None)
     embeds = (calib.args or {}).get("image_embeds_dir") or dirs["image_embeds_dir"]
+    # Dense GPTQ needs H, but cannot produce expert statistics. Keep the
+    # explicitly requested calibration-only path independent of conversion.
+    collect_moe = (
+        not hessian_dir
+        or not quant
+        or quant.name != "mixed"
+        or needs_moe_stats(quant.config_groups)
+    )
     outputs = [os.path.join(hessian_dir, "hessian_meta.json")] if hessian_dir else []
-    outputs.append(os.path.join(stats_dir, "moe_expert_stats.json"))
-    if (calib.args or {}).get("enable_mtp"):
-        outputs.append(os.path.join(stats_dir, "mtp_moe_expert_stats.json"))
+    if collect_moe:
+        outputs.append(os.path.join(stats_dir, "moe_expert_stats.json"))
+        if (calib.args or {}).get("enable_mtp"):
+            outputs.append(os.path.join(stats_dir, "mtp_moe_expert_stats.json"))
     if all(os.path.isfile(p) for p in outputs):
         print(f"calib stage: reusing {', '.join(outputs)}")
         run_smoothing(config, config_path)
@@ -246,17 +264,22 @@ def run_calibration(config, config_path):
            "-c", config_path, "--model-path",
            (calib.args or {}).get("model_path") or config.model_config.model_path,
            "--image-embeds-dir", embeds]  # fmt: skip
+    if model_check:
+        cmd.extend(["--model-check", model_check])
     # Passed explicitly: the subprocess re-reads the YAML and would otherwise miss dirs
     # derived from a --save-path given on the command line.
     if hessian_dir:
         smooth = smoothing_options(config)
         if smooth and "config_groups" in smooth and not (calib.args or {}).get("modules"):
             cmd += ["--modules", hessian_modules(spec_from_config(config))]
-        cmd += ["--hessian-dir", hessian_dir,
-                "--moe-stats-out", os.path.join(stats_dir, "moe_expert_stats.json")]  # fmt: skip
-        if (calib.args or {}).get("enable_mtp"):
-            cmd += ["--mtp-moe-stats-out",
-                    os.path.join(stats_dir, "mtp_moe_expert_stats.json")]  # fmt: skip
+        cmd += ["--hessian-dir", hessian_dir]
+        if collect_moe:
+            cmd += ["--moe-stats-out", os.path.join(stats_dir, "moe_expert_stats.json")]
+            if (calib.args or {}).get("enable_mtp"):
+                cmd += [
+                    "--mtp-moe-stats-out",
+                    os.path.join(stats_dir, "mtp_moe_expert_stats.json"),
+                ]
     else:
         cmd += ["--output-dir", stats_dir]
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 4))

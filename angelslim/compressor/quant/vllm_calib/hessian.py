@@ -452,8 +452,9 @@ def setup_hessian_hooks(model):
         w13._gptq_layer_name = name
         moe += 1
 
-    hooks.install()
-    hooks.register_observer(_gptq_moe_observer)
+    if moe:
+        hooks.install()
+        hooks.register_observer(_gptq_moe_observer)
 
     model._gptq_hessian_hooks = handles
     return (
