@@ -149,25 +149,38 @@ def _collective_device(fallback: Optional[torch.device] = None) -> torch.device:
     return torch.device("cpu")
 
 
+def _broadcast_int(value: int, fallback_device: Optional[torch.device] = None) -> int:
+    """Broadcast a rank 0 int32 status code so every rank takes the same branch."""
+    if not _dist_active():
+        return int(value)
+    device = _collective_device(fallback_device)
+    code = torch.tensor([int(value)], dtype=torch.int32, device=device)
+    torch.distributed.broadcast(code, src=0)
+    return int(code.item())
+
+
 def _broadcast_flag(value: bool, fallback_device: Optional[torch.device] = None) -> bool:
     """Broadcast rank 0 boolean status so every rank takes the same branch."""
-    if not _dist_active():
-        return bool(value)
-    device = _collective_device(fallback_device)
-    flag = torch.tensor([int(bool(value))], dtype=torch.int32, device=device)
-    torch.distributed.broadcast(flag, src=0)
-    return bool(flag.item())
+    return bool(_broadcast_int(int(bool(value)), fallback_device))
 
 
-def _broadcast_tensor_into(src: Optional[torch.Tensor], target: torch.Tensor) -> None:
-    """Broadcast a shape-validated tensor from rank 0 into ``target.data``."""
-    comm_device = _collective_device(target.device)
-    if _rank() == 0:
-        tmp = src.to(device=comm_device, dtype=target.dtype).contiguous()
-    else:
-        tmp = torch.empty(target.shape, dtype=target.dtype, device=comm_device)
-    torch.distributed.broadcast(tmp, src=0)
-    target.data.copy_(tmp)
+def _raise_rank0_error(error: Optional[BaseException], context: str) -> None:
+    """Re-raise rank 0's original error on rank 0 or fail fast on peer ranks."""
+    if error is not None:
+        raise error
+    raise RuntimeError(f"Rank 0 failed while {context}; see rank 0 traceback for details.")
+
+
+def _read_tensor_rank0(reader, key: str):
+    """Read ``key`` on rank 0, capturing errors so peer ranks can be unblocked."""
+    if _rank() != 0:
+        return None, None
+    try:
+        return reader.get_tensor(key), None
+    except BaseException as exc:  # noqa: BLE001
+        if not _dist_active():
+            raise
+        return None, exc
 
 
 def _cleanup() -> None:
@@ -512,37 +525,72 @@ def iter_safetensors_shards(model_path):
             yield shard_path, sorted(r.keys())
 
 
-def _broadcast_into_target(src, target, *, is_buffer=False, key=None):
+def _broadcast_into_target(src, target, *, is_buffer=False, key=None, rank0_error=None):
     """Copy ``src`` (rank0 only, or None on other ranks) into ``target``.
 
     Handles three cases:
-      * ZeRO-3 sharded ``Parameter``: gather, rank0 writes, exit gather.
-      * Regular distributed ``Parameter`` / replicated buffer: rank0 stages,
-        then broadcast.
-      * Single-process: direct copy.
+      * ZeRO-3 sharded ``Parameter``: gather, rank0 writes (catching errors so
+        all ranks exit the gather symmetrically), then broadcast status.
+      * Regular distributed ``Parameter`` / replicated buffer: rank0 validates
+        and stages on the collective device, broadcasts a 3-state status
+        (``1=ok, 0=skip, -1=error``), then broadcasts the tensor payload.
+      * Single-process: validate shape and direct copy.
     """
     dist_active = _dist_active()
     rank = _rank()
+    label = f"loading tensor {key!r}" if key else "loading tensor"
+
+    if not dist_active and rank0_error is not None:
+        raise rank0_error
 
     if is_zero3_param(target):
-        ok = False
+        status = -1 if rank0_error is not None else 0
+        error = rank0_error
         with gathered_param_if_zero3(target, modifier_rank=0):
-            if rank == 0 and src is not None and src.shape == target.shape:
-                target.data.copy_(src.to(device=target.device, dtype=target.dtype))
-                ok = True
-        return _broadcast_flag(ok, target.device)
+            if rank == 0 and error is None and src is not None and src.shape == target.shape:
+                try:
+                    target.data.copy_(src.to(device=target.device, dtype=target.dtype))
+                    status = 1
+                except BaseException as exc:  # noqa: B036, BLE001
+                    error = exc
+                    status = -1
+        status = _broadcast_int(status, target.device)
+        if status < 0:
+            _raise_rank0_error(error, label)
+        return status == 1
 
-    # Regular tensor (parameter or buffer).
-    if dist_active:
-        ok = rank == 0 and src is not None and src.shape == target.shape
-        if not _broadcast_flag(ok, target.device):
+    if not dist_active:
+        if src is None or src.shape != target.shape:
             return False
-        _broadcast_tensor_into(src, target)
+        target.data.copy_(src.to(device=target.device, dtype=target.dtype))
         return True
 
-    if src is None or src.shape != target.shape:
+    # Regular distributed tensor (parameter or buffer).
+    comm_device = _collective_device(target.device)
+    status = 0
+    error = rank0_error
+    tmp = None
+    if rank == 0:
+        if error is not None:
+            status = -1
+        elif src is not None and src.shape == target.shape:
+            try:
+                tmp = src.to(device=comm_device, dtype=target.dtype).contiguous()
+                status = 1
+            except BaseException as exc:  # noqa: B036, BLE001
+                error = exc
+                status = -1
+
+    status = _broadcast_int(status, comm_device)
+    if status < 0:
+        _raise_rank0_error(error, label)
+    if status == 0:
         return False
-    target.data.copy_(src.to(device=target.device, dtype=target.dtype))
+
+    if rank != 0:
+        tmp = torch.empty(target.shape, dtype=target.dtype, device=comm_device)
+    torch.distributed.broadcast(tmp, src=0)
+    target.data.copy_(tmp)
     return True
 
 
@@ -562,7 +610,6 @@ def stream_load_weights(model, model_path, log_prefix="[zero3]"):
 
     name_to_param = dict(model.named_parameters())
     name_to_buffer = dict(model.named_buffers())
-    rank = _rank()
 
     loaded = 0
     skipped = 0
@@ -577,8 +624,7 @@ def stream_load_weights(model, model_path, log_prefix="[zero3]"):
                     if n_exp == 0:
                         skipped += 1
                         continue
-                    src = reader.get_tensor(key) if rank == 0 else None
-                    valid_src = src is not None and src.ndim >= 3 and src.shape[-2] % 2 == 0
+                    expert_pairs = []
                     for i in range(n_exp):
                         gkey = f"{base}.{i}.gate_proj.weight"
                         ukey = f"{base}.{i}.up_proj.weight"
@@ -586,12 +632,23 @@ def stream_load_weights(model, model_path, log_prefix="[zero3]"):
                         utgt = name_to_param.get(ukey)
                         if gtgt is None or utgt is None:
                             skipped += 2
-                            continue
+                        else:
+                            expert_pairs.append((i, gkey, ukey, gtgt, utgt))
+                    if not expert_pairs:
+                        continue
+                    src, read_error = _read_tensor_rank0(reader, key)
+                    valid_src = (
+                        src is not None
+                        and src.ndim >= 3
+                        and src.shape[-2] > 0
+                        and src.shape[-2] % 2 == 0
+                    )
+                    for i, gkey, ukey, gtgt, utgt in expert_pairs:
                         if valid_src and i < src.shape[0]:
                             gsrc, usrc = src[i].chunk(2, dim=-2)
                         else:
                             gsrc, usrc = None, None
-                        if _broadcast_into_target(gsrc, gtgt, key=gkey):
+                        if _broadcast_into_target(gsrc, gtgt, key=gkey, rank0_error=read_error):
                             seen_targets.add(gkey)
                             loaded += 1
                         else:
@@ -608,16 +665,21 @@ def stream_load_weights(model, model_path, log_prefix="[zero3]"):
                     if n_exp == 0:
                         skipped += 1
                         continue
-                    src = reader.get_tensor(key) if rank == 0 else None
-                    valid_src = src is not None and src.ndim >= 3
+                    expert_targets = []
                     for i in range(n_exp):
                         dkey = f"{base}.{i}.down_proj.weight"
                         dtgt = name_to_param.get(dkey)
                         if dtgt is None:
                             skipped += 1
-                            continue
+                        else:
+                            expert_targets.append((i, dkey, dtgt))
+                    if not expert_targets:
+                        continue
+                    src, read_error = _read_tensor_rank0(reader, key)
+                    valid_src = src is not None and src.ndim >= 3
+                    for i, dkey, dtgt in expert_targets:
                         dsrc = src[i] if (valid_src and i < src.shape[0]) else None
-                        if _broadcast_into_target(dsrc, dtgt, key=dkey):
+                        if _broadcast_into_target(dsrc, dtgt, key=dkey, rank0_error=read_error):
                             seen_targets.add(dkey)
                             loaded += 1
                         else:
@@ -632,8 +694,10 @@ def stream_load_weights(model, model_path, log_prefix="[zero3]"):
                     if tgt is None:
                         skipped += 1
                         continue
-                    src = reader.get_tensor(key) if rank == 0 else None
-                    if _broadcast_into_target(src, tgt, is_buffer=is_buf, key=key):
+                    src, read_error = _read_tensor_rank0(reader, key)
+                    if _broadcast_into_target(
+                        src, tgt, is_buffer=is_buf, key=key, rank0_error=read_error
+                    ):
                         seen_targets.add(key)
                         loaded += 1
                     else:
@@ -736,11 +800,18 @@ def _coerce_scale_tensor(
         return None
 
 
-def _copy_scale_into(src, target):
+def _copy_scale_into(src, target, *, key=None, rank0_error=None):
     """rank0-driven copy of a scale-like tensor into a (possibly ZeRO-3)
     Parameter, with shape coercion for scalar/per-tensor mismatch."""
-    coerced = _coerce_scale_tensor(src, _ds_full_shape(target)) if _rank() == 0 else None
-    return _broadcast_into_target(coerced, target)
+    coerced = None
+    if _rank() == 0 and rank0_error is None:
+        try:
+            coerced = _coerce_scale_tensor(src, _ds_full_shape(target))
+        except BaseException as exc:  # noqa: BLE001
+            if not _dist_active():
+                raise
+            rank0_error = exc
+    return _broadcast_into_target(coerced, target, key=key, rank0_error=rank0_error)
 
 
 def stream_load_scales(model, ckpt_dir, log_prefix="[zero3]"):
@@ -769,7 +840,6 @@ def stream_load_scales(model, ckpt_dir, log_prefix="[zero3]"):
     from ..compressor.qat.modules.quantizer import QuantLinear
 
     named_modules = dict(model.named_modules())
-    rank = _rank()
     loaded = 0
     skipped = 0
 
@@ -784,7 +854,7 @@ def stream_load_scales(model, ckpt_dir, log_prefix="[zero3]"):
                 if not targets:
                     skipped += 1
                     continue
-                src = reader.get_tensor(key) if rank == 0 else None
+                resolved_targets = []
                 for tgt_layer, tgt_qname, tgt_sub in targets:
                     module = named_modules.get(tgt_layer)
                     if not isinstance(module, QuantLinear):
@@ -798,7 +868,12 @@ def stream_load_scales(model, ckpt_dir, log_prefix="[zero3]"):
                     if not isinstance(target, torch.nn.Parameter):
                         skipped += 1
                         continue
-                    if _copy_scale_into(src, target):
+                    resolved_targets.append((quantizer, tgt_qname, tgt_sub, target))
+                if not resolved_targets:
+                    continue
+                src, read_error = _read_tensor_rank0(reader, key)
+                for quantizer, tgt_qname, tgt_sub, target in resolved_targets:
+                    if _copy_scale_into(src, target, key=key, rank0_error=read_error):
                         loaded += 1
                         if tgt_qname == "act_quantizer" and tgt_sub == "scale":
                             quantizer.init = True
@@ -897,12 +972,7 @@ def save_via_model_save_func(
     if dist_active:
         save_ok = _broadcast_flag(save_error is None)
         if not save_ok:
-            if save_error is not None:
-                raise save_error
-            raise RuntimeError(
-                f"Rank 0 failed while saving checkpoint to {save_target_dir!r}; "
-                "see rank 0 traceback for details."
-            )
+            _raise_rank0_error(save_error, f"saving checkpoint to {save_target_dir!r}")
 
 
 # ---------------------------------------------------------------------------
