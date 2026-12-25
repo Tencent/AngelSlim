@@ -132,9 +132,9 @@ class LossFilter:
         else:
             filter_tokens = self.get_filter_tokens(model_type)
 
-        # Flatten loss and labels for processing
-        loss_flat = loss.view(-1)
-        labels_flat = labels.view(-1)
+        # Shifted batches can be strided slices of the original sequences.
+        loss_flat = loss.reshape(-1)
+        labels_flat = labels.reshape(-1)
 
         # Cross-entropy returns zero at ignored next-token labels. Exclude
         # those positions from the denominator when callers average the loss.
