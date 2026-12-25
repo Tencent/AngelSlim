@@ -66,9 +66,9 @@ def _drv():
 
 
 # ===========================================================================
-# Default variant sweep == dense + the live registry
+# The default sweep covers all publicly runnable variants.
 # ===========================================================================
-def test_default_variants_cover_dense_plus_every_registered_algorithm():
+def test_default_variants_cover_dense_and_public_algorithms():
     L = _drv()
     import angelslim.compressor.sparsity.algorithms  # noqa: F401  register
     from angelslim.compressor.sparsity.registry import SparsityAlgorithmRegistry
@@ -77,9 +77,16 @@ def test_default_variants_cover_dense_plus_every_registered_algorithm():
     assert "dense" not in registered
     assert "stem" in registered  # the algo the v2 run once dropped — must be in
     listed = {v for v in L.DEFAULT_VARIANTS.split(",") if v}
-    assert listed == ({"dense"} | registered), (
-        f"default sweep {sorted(listed)} != dense + registry " f"{sorted({'dense'} | registered)}"
-    )
+    assert "cosa" in registered
+    assert listed == {"dense"} | (registered - {"cosa"})
+    for name in registered:
+        # Parallel workers always pass --allow-pseudo-sparse.
+        kwargs = L._accuracy_variant_kwargs(name, 32768, True)
+        if name == "cosa":
+            assert not kwargs.get("allow_pseudo_sparse")
+            assert L._kernel_path(name, 128) == "real"
+        else:
+            assert kwargs["allow_pseudo_sparse"]
 
 
 # ===========================================================================
