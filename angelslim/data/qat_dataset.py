@@ -31,7 +31,12 @@ class QATDataset(IterableDataset):
         return self._samples[index]
 
     def __iter__(self):
-        return iter(self._samples)
+        worker = torch.utils.data.get_worker_info()
+        if worker is None:
+            return iter(self._samples)
+        # Each DataLoader worker has a replica of the entire iterable dataset.
+        indices = range(worker.id, len(self._samples), worker.num_workers)
+        return (self._samples[i] for i in indices)
 
     def _build_from_raw(self, dataset, tokenizer, block_size):
         concatenated = {}
