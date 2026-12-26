@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import types
+from unittest.mock import patch
 
 import pytest
 
@@ -56,15 +57,16 @@ def _install_stubs():
             mod = _module(pkg)
             mod.__path__ = []
 
-    if "angelslim.utils.lazy_imports" not in sys.modules:
-        lazy = _module("angelslim.utils.lazy_imports")
-        lazy.qwen_omni_utils = types.ModuleType("qwen_omni_utils")
+    # The multimodal tests use a different stub for this module.
+    lazy = _module("angelslim.utils.lazy_imports")
+    lazy.qwen_omni_utils = types.ModuleType("qwen_omni_utils")
 
     if "angelslim.data.base_dataset" not in sys.modules:
         base_mod = _module("angelslim.data.base_dataset")
         base_mod.BaseDataset = type("BaseDataset", (), {"__init__": lambda *a, **k: None})
 
 
+@patch.dict(sys.modules)
 def _load_omni_dataset_cls():
     _install_stubs()
     spec = importlib.util.spec_from_file_location(
@@ -93,6 +95,30 @@ def _write_jsonl(path, records):
     with open(path, "w") as f:
         for r in records:
             f.write(json.dumps(r) + "\n")
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+@pytest.mark.parametrize("kind", ["video", "audio", "image"])
+def test_only_populated_media_paths_are_attached(tmp_path, omni_cls, kind, missing):
+    data_file = tmp_path / "mixed.jsonl"
+    record = {
+        "messages": [{"role": "user", "content": f"<{kind}>describe"}],
+        "video_path": missing,
+        "audio_path": missing,
+        "image_path": missing,
+    }
+    record[f"{kind}_path"] = "clips/sample"
+    _write_jsonl(data_file, [record])
+    dataset = _make_instance(omni_cls)
+    captured = []
+    dataset._process_and_append = captured.append
+
+    dataset._load_file_based_dataset(str(data_file), num_samples=-1)
+
+    assert captured[0][0]["content"] == [
+        {"type": "text", "text": "describe"},
+        {"type": kind, kind: str(tmp_path / "clips" / "sample")},
+    ]
 
 
 def test_assistant_messages_are_preserved(tmp_path, omni_cls):
