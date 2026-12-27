@@ -227,6 +227,11 @@ class MultiModalDataset(BaseDataset):
 
         labels = inputs["input_ids"].roll(shifts=-1, dims=-1)
         labels[:, -1] = -100
+        attention_mask = inputs.get("attention_mask")
+        if attention_mask is not None:
+            # Both the predicting position and its next-token target must be valid.
+            valid = attention_mask.bool()
+            labels[:, :-1].masked_fill_(~(valid[:, :-1] & valid[:, 1:]), -100)
         inputs["labels"] = labels
 
         self.data.append(inputs)
