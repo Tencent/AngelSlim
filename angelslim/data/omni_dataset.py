@@ -50,10 +50,12 @@ class OmniDataset(BaseDataset):
         data_dir = path_obj.parent
 
         line_count = 0
-        with open(data_path, "r") as f:
+        with open(data_path, "r", encoding="utf-8-sig") as f:
             for line in f:
                 if num_samples > 0 and line_count >= num_samples:
                     break
+                if line.isspace():
+                    continue
                 data = json.loads(line.strip())
                 video_path = None
                 audio_path = None
