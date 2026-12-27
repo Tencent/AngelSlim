@@ -298,6 +298,9 @@ def _finalize_quantizer(quantizer, dtype, device, tag=""):
             del quantizer.overall_scale, quantizer.overall_zero_point, quantizer.calib_count
         else:
             del quantizer.overall_scale, quantizer.calib_count
+        for attr in ("calib_min", "calib_max"):
+            if hasattr(quantizer, attr):
+                delattr(quantizer, attr)
 
 
 def set_quant_state(model, weight_quant=False, act_quant=False, qkv_quant=None):

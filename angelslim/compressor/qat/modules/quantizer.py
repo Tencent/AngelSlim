@@ -547,27 +547,17 @@ class Quantizer(nn.Module):
 
         return s / self.qmax
 
-    def _compute_scales_and_zero_points(self, x, granularity="per-tensor", group_size=-1):
+    def _compute_min_max(self, x, granularity="per-tensor", group_size=-1):
+        """Range of ``x`` per quantization group, widened to include 0."""
         if granularity == "per-tensor":
-            xmin = min(torch.min(x.flatten()), 0.0)
-            xmax = max(torch.max(x.flatten()), 0.0)
-            if xmin == xmax:
-                xmin, xmax = -1.0, 1.0
-            s = max((xmax - xmin) / (self.qmax - self.qmin), 1e-8)
-            zp = torch.round(-xmin / s) + self.qmin
+            xmin = torch.clamp(torch.min(x.flatten()), max=0.0)
+            xmax = torch.clamp(torch.max(x.flatten()), min=0.0)
 
         elif granularity == "per-channel":
             if len(x.shape) > 2:
                 x = x.flatten(1)
-            tmp = torch.zeros(x.shape[0], device=x.device, dtype=x.dtype)
-            xmin = torch.minimum(x.min(dim=-1)[0], tmp)
-            xmax = torch.maximum(x.max(dim=-1)[0], tmp)
-            mask = xmin == xmax
-            xmin[mask], xmax[mask] = -1.0, 1.0
-            s = torch.clamp((xmax - xmin) / (self.qmax - self.qmin), min=1e-8)
-            zp = torch.round(-xmin / s) + self.qmin
-            s = s.unsqueeze(1)
-            zp = zp.unsqueeze(1)
+            xmin = torch.clamp(x.min(dim=-1)[0], max=0.0).unsqueeze(1)
+            xmax = torch.clamp(x.max(dim=-1)[0], min=0.0).unsqueeze(1)
 
         elif granularity == "per-group":
             if x.shape[1] % group_size != 0:
@@ -575,29 +565,17 @@ class Quantizer(nn.Module):
                     f"dim 1 ({x.shape[1]}) not divisible by group_size ({group_size})"
                 )
             x_g = x.view(x.shape[0], x.shape[1] // group_size, group_size)
-            tmp = torch.zeros(x_g.shape[0], x_g.shape[1], device=x.device, dtype=x.dtype)
-            xmin = torch.minimum(x_g.min(dim=-1)[0], tmp)
-            xmax = torch.maximum(x_g.max(dim=-1)[0], tmp)
-            mask = xmin == xmax
-            xmin[mask], xmax[mask] = -1.0, 1.0
-            s = torch.clamp((xmax - xmin) / (self.qmax - self.qmin), min=1e-8)
-            zp = torch.round(-xmin / s) + self.qmin
+            xmin = torch.clamp(x_g.min(dim=-1)[0], max=0.0)
+            xmax = torch.clamp(x_g.max(dim=-1)[0], min=0.0)
 
         elif granularity == "per-token":
             rx = x.reshape(-1, x.shape[-1])
-            tmp = torch.zeros(rx.shape[0], device=x.device, dtype=x.dtype)
-            xmin = torch.minimum(rx.min(dim=1)[0], tmp)
-            xmax = torch.maximum(rx.max(dim=1)[0], tmp)
-            mask = xmin == xmax
-            xmin[mask], xmax[mask] = -1.0, 1.0
-            s = torch.clamp((xmax - xmin) / (self.qmax - self.qmin), min=1e-8)
-            zp = torch.round(-xmin / s) + self.qmin
-            s = s.unsqueeze(1)
-            zp = zp.unsqueeze(1)
+            xmin = torch.clamp(rx.min(dim=1)[0], max=0.0).unsqueeze(1)
+            xmax = torch.clamp(rx.max(dim=1)[0], min=0.0).unsqueeze(1)
 
         elif granularity == "per-head":
             # Per-head: reshape [..., num_heads * head_dim] -> [..., num_heads, head_dim]
-            # then reduce over all dims except num_heads to get scale/zp shape (num_heads,)
+            # then reduce over all dims except num_heads to get min/max shape (num_heads,)
             assert self.num_heads > 0, "num_heads must be set for per-head granularity"
             head_dim = x.shape[-1] // self.num_heads
             x_heads = x.view(*x.shape[:-1], self.num_heads, head_dim)
@@ -607,23 +585,26 @@ class Quantizer(nn.Module):
             else:
                 flat = x_heads  # (num_heads, head_dim)
                 reduce_dims = (-1,)
-            tmp = torch.zeros(self.num_heads, device=x.device, dtype=x.dtype)
-            xmin = torch.minimum(flat.amin(dim=reduce_dims), tmp)  # (num_heads,)
-            xmax = torch.maximum(flat.amax(dim=reduce_dims), tmp)  # (num_heads,)
-            mask = xmin == xmax
-            xmin[mask], xmax[mask] = -1.0, 1.0
-            s = torch.clamp((xmax - xmin) / (self.qmax - self.qmin), min=1e-8)
-            zp = torch.round(-xmin / s) + self.qmin
+            xmin = torch.clamp(flat.amin(dim=reduce_dims), max=0.0)  # (num_heads,)
+            xmax = torch.clamp(flat.amax(dim=reduce_dims), min=0.0)  # (num_heads,)
 
         else:
             raise ValueError(f"Unsupported granularity: {granularity}")
 
-        zp = torch.clamp(
-            zp if isinstance(zp, torch.Tensor) else torch.tensor(zp),
-            self.qmin,
-            self.qmax,
-        )
+        return xmin, xmax
+
+    def _scales_and_zero_points_from_min_max(self, xmin, xmax):
+        mask = xmin == xmax
+        xmin = torch.where(mask, torch.full_like(xmin, -1.0), xmin)
+        xmax = torch.where(mask, torch.full_like(xmax, 1.0), xmax)
+        s = torch.clamp((xmax - xmin) / (self.qmax - self.qmin), min=1e-8)
+        zp = torch.round(-xmin / s) + self.qmin
+        zp = torch.clamp(zp, self.qmin, self.qmax)
         return s, zp
+
+    def _compute_scales_and_zero_points(self, x, granularity="per-tensor", group_size=-1):
+        xmin, xmax = self._compute_min_max(x, granularity, group_size)
+        return self._scales_and_zero_points_from_min_max(xmin, xmax)
 
     def _lazy_init(self, x):
         if not hasattr(self, "calib_count"):
@@ -637,9 +618,18 @@ class Quantizer(nn.Module):
         if self.is_sym:
             self.overall_scale.append(self._compute_scales(x, self.granularity, self.group_size))
         else:
-            scale, zp = self._compute_scales_and_zero_points(x, self.granularity, self.group_size)
-            self.overall_scale.append(scale)
-            self.overall_zero_point.append(zp)
+            # A (scale, zero_point) pair per batch cannot be merged
+            # element-wise: the larger scale and the larger zero point may
+            # come from different batches, and together they cover neither
+            # range. Track the running min/max and derive one pair from it.
+            xmin, xmax = self._compute_min_max(x, self.granularity, self.group_size)
+            if self.calib_count:
+                xmin = torch.minimum(self.calib_min, xmin)
+                xmax = torch.maximum(self.calib_max, xmax)
+            self.calib_min, self.calib_max = xmin, xmax
+            scale, zp = self._scales_and_zero_points_from_min_max(xmin, xmax)
+            self.overall_scale = [scale]
+            self.overall_zero_point = [zp]
         self.calib_count += x.shape[0]
 
     def _expand_scale_zp(self, scale, zero_point, x):
