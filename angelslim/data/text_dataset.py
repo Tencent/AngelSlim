@@ -60,21 +60,23 @@ class TextDataset(BaseDataset):
                 if key not in concatenated:
                     concatenated[key] = []
                 concatenated[key].extend(tokenized[key])
+            # The limit counts packed blocks, not source rows.
+            if num_samples > 0 and len(concatenated["input_ids"]) >= num_samples * block_size:
+                break
 
         if not concatenated:
             return
 
         total = len(concatenated["input_ids"])
+        if num_samples > 0:
+            total = min(total, num_samples * block_size)
         if total >= block_size:
             total = (total // block_size) * block_size
         result = {
             k: [t[i : i + block_size] for i in range(0, total, block_size)]
             for k, t in concatenated.items()
         }
-        total_samples = len(result["input_ids"])
-        if num_samples > 0:
-            total_samples = min(num_samples, total_samples)
-        for i in range(total_samples):
+        for i in range(len(result["input_ids"])):
             inputs = {
                 "input_ids": torch.tensor(result["input_ids"][i]).unsqueeze(0).to(self.device)
             }
