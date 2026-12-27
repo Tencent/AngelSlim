@@ -24,6 +24,7 @@ from safetensors.torch import safe_open, save_file
 from tqdm import tqdm
 
 from angelslim.compressor.quant.core import weight_dequant
+from angelslim.compressor.quant.core.weight_quantize import collect_weight_index
 
 SUFFIX_TO_QUANT = [
     ".gate_and_up_proj.weight",
@@ -263,12 +264,7 @@ def main(input_path, output_path, group_size, bit, zero_point, exclude_patterns=
         )
         p.start()
         processes.append(p)
-    for p in processes:
-        p.join()
-
-    index = {}
-    for result in return_dict.values():
-        index.update(result)
+    index = collect_weight_index(processes, safetensor_files, return_dict)
     with open(os.path.join(output_path, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {}, "weight_map": index}, f, indent=2)
 

@@ -220,6 +220,13 @@ def main(bf16_path, fp8_path, block_size, ac_json_data):
     for p in processes:
         p.join()
 
+    failed = {i: p.exitcode for i, p in enumerate(processes) if p.exitcode != 0}
+    missing = sorted(set(safetensor_files).difference(return_dict.keys()))
+    if failed or missing:
+        raise RuntimeError(
+            f"Weight conversion incomplete. Worker exit codes: {failed}. Missing shards: {missing}"
+        )
+
     index = {}
     for result in return_dict.values():
         index.update(result)
