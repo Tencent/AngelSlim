@@ -85,3 +85,38 @@ def test_same_revision_different_benchmark_inputs(tmp_path):
             assert report["complete"]
             assert report["limit"] == 0
             assert report["variants"]["a_shape"]["delta_vs_dense"] == -5
+
+
+def test_bad_worker_json_does_not_hide_valid_results(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "evaluation" / "longbench_lmeval_merge.py"
+    out = tmp_path / "merged.json"
+    dense = {"model": "current", "variants": {"dense": {"overall": 80}}}
+    (tmp_path / "dense.json").write_text(json.dumps(dense))
+    command = [
+        sys.executable,
+        str(script),
+        "--workdir",
+        str(tmp_path),
+        "--out",
+        str(out),
+        "--variants",
+        "a_shape,dense",
+    ]
+    for bad_data in (
+        b'{"variants":',
+        b"\xff",
+        b"null",
+        b'{"variants":null}',
+        b'{"variants":{"a_shape":null}}',
+        b'{"env":null,"variants":{}}',
+        b'{"problems":null,"variants":{}}',
+    ):
+        (tmp_path / "a_shape.json").write_bytes(bad_data)
+        out.write_text('{"complete":true}')
+        result = subprocess.run(command, check=False)
+        assert result.returncode == 1
+        report = json.loads(out.read_text())
+        assert not report["complete"]
+        assert report["model"] == "current"
+        assert report["variants"] == dense["variants"]
+        assert report["problems"][0]["variant"] == "a_shape"

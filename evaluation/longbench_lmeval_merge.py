@@ -64,8 +64,21 @@ def main() -> int:
         if not os.path.isfile(path):
             problems.append({"variant": v, "reason": "missing per-variant JSON"})
             continue
-        with open(path, encoding="utf-8") as f:
-            part = json.load(f)
+        try:
+            with open(path, encoding="utf-8") as f:
+                part = json.load(f)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            problems.append({"variant": v, "reason": f"unreadable per-variant JSON: {exc}"})
+            continue
+        if (
+            not isinstance(part, dict)
+            or not isinstance(part.get("variants"), dict)
+            or not isinstance(part.get("env", {}), dict)
+            or not isinstance(part.get("problems", []), list)
+            or not all(isinstance(block, dict) for block in part["variants"].values())
+        ):
+            problems.append({"variant": v, "reason": "invalid per-variant JSON structure"})
+            continue
         # Each worker owns only its requested variant, even at the same git SHA.
         unexpected = set(part.get("variants", {})) - {v}
         if unexpected:
