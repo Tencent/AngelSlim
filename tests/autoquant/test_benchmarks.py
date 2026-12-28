@@ -109,6 +109,26 @@ class BenchmarkFiles(unittest.TestCase):
 
 
 class AdapterTests(BenchmarkFiles):
+    def test_hf_scoring_records_builtin_kernels(self):
+        from tools.autoquant.benchmarks import run
+
+        self.write_rows({"prompt": "Return a value.", "answer": "1"})
+        self.config.write_text("tasks:\n  local: {data_path: input.jsonl}\n")
+        (self.root / "config.json").write_text("{}")
+        args = ["--backend", "hf", "--baseline", "--model", str(self.root)]
+        with (
+            patch.dict(os.environ),
+            patch.object(run, "version", return_value="test"),
+            patch.object(tasks, "version", return_value="test"),
+            patch.object(tasks, "evaluate", side_effect=RuntimeError("before inference")) as call,
+            self.assertRaisesRegex(RuntimeError, "before inference"),
+        ):
+            run.main([*args, "--run-dir", str(self.root), "--config", str(self.config)])
+        protocol, backend, options = call.call_args.args
+        self.assertEqual(backend, "hf")
+        self.assertIs(options["use_kernels"], False)
+        self.assertIs(protocol["options"]["use_kernels"], False)
+
     def test_apex_prompt_and_answer(self):
         self.write_rows({"problem_idx": 1, "problem": "Find N.", "answer": "4049"})
         row = json.loads(self.prepare_rows("apex").read_text())
@@ -122,8 +142,9 @@ class AdapterTests(BenchmarkFiles):
 
     def test_downloads_require_opt_in_and_inputs_are_read_only(self):
         for command in ("apex", "critpt"):
-            with self.subTest(command=command), self.assertRaisesRegex(
-                ValueError, "allow-downloads"
+            with (
+                self.subTest(command=command),
+                self.assertRaisesRegex(ValueError, "allow-downloads"),
             ):
                 self.dispatch([command, "--output", str(self.output)])
         self.write_rows({"problem": "Question", "answer": "1"})
@@ -140,6 +161,14 @@ class AdapterTests(BenchmarkFiles):
         self.write_rows(dict(pid="sudoku", puzzlink_url="https://puzz.link/p", solution_enc=enc))
         pencil_row = json.loads(self.prepare_rows("pencil").read_text())
         self.assertEqual(json.loads(pencil_row["answer"]), ["mouse,left,1,1"])
+
+    def test_json_reference_checked_before_scoring(self):
+        for invalid in ("not JSON", "[NaN]", "1e999"):
+            self.write_rows({"prompt": "Return a value.", "answer": invalid})
+            with self.assertRaisesRegex(ValueError, "invalid JSON reference"):
+                tasks.check_local_task(self.source, "json_equal")
+        self.write_rows({"prompt": "Return a value.", "answer": "null"})
+        tasks.check_local_task(self.source, "json_equal")
 
     def pack_critpt(self, templates, *answers):
         self.write_rows(*answers)
@@ -744,6 +773,14 @@ class GraderTests(unittest.TestCase):
         pred = 'Sure.\n```json\n["mouse,left,1,1", "key,2"]\n```\n'
         self.assertTrue(graders.json_equal(pred, gold))
         self.assertFalse(graders.json_equal('["mouse,left,1,2"]', gold))
+
+    def test_json_equal_distinguishes_null_booleans_and_numbers(self):
+        for invalid in ("", "not JSON", "```json\n[```", "[" * 1500):
+            self.assertFalse(graders.json_equal(invalid, "null"))
+        self.assertTrue(graders.json_equal("```json\nnull\n```", "null"))
+        self.assertFalse(graders.json_equal("[true]", "[1]"))
+        self.assertFalse(graders.json_equal('{"a": [0]}', '{"a": [false]}'))
+        self.assertTrue(graders.json_equal('{"a": [1.0, true]}', '{"a": [1, true]}'))
 
     def test_mrcr_prefix_once_no_strip_and_default_matcher(self):
         self.assertEqual(graders.mrcr_score(" pa", "pa", "p"), 0.0)

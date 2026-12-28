@@ -5,7 +5,7 @@
 
 from functools import cache
 
-from . import clamped_swiglu
+from . import MXFP4_A8, clamped_swiglu
 
 
 def mxfp8_qdq(x):
@@ -49,10 +49,18 @@ def install_linear_hooks(model, seen):
 
     count = 0
     for layer in model.modules():
-        kernel = getattr(getattr(layer, "scheme", None), "kernel", None)
-        if isinstance(kernel, EmulationMxfp8LinearKernel):
-            layer.register_forward_pre_hook(pre_hook)
-            count += 1
+        scheme = getattr(layer, "scheme", None)
+        kernel = getattr(scheme, "kernel", None)
+        if type(scheme).__name__ == MXFP4_A8:
+            if (
+                type(kernel).__name__ != "EmulationMxfp4LinearKernel"
+                or kernel.config.activation_quant_key is not None
+            ):
+                raise ValueError("MXFP8 input QDQ requires weight-only MXFP4 emulation")
+        elif not isinstance(kernel, EmulationMxfp8LinearKernel):
+            continue
+        layer.register_forward_pre_hook(pre_hook)
+        count += 1
     return count
 
 
@@ -93,6 +101,8 @@ def expert_method_cls():
             else:
                 super().activation(activation, output, input, **kwargs)
             if self.autoquant_scale == "block":
+                if compensate := getattr(self, "_angelslim_down_input", None):
+                    compensate(output)
                 output.copy_(mxfp8_qdq(output))
             self.autoquant_ran = True
 

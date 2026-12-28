@@ -41,6 +41,16 @@ CALIB_ARGS = {
     "rows_per_expert",
     "expert_quota",
     "row_stride",
+    "r1_rot",
+    "smooth",
+    "gate_weight",
+    "gate_weight_power",
+    "token_weight",
+    "token_weight_floor",
+    "token_weight_power",
+    "token_weight_window",
+    "token_weight_num_logprobs",
+    "token_weight_temperature",
 }
 
 
@@ -61,19 +71,46 @@ def calibration_args(cfg, adapter):
     allowed(
         args, CALIB_ARGS | adapter.calibration_keys | {"modules", "enable_mtp"}, "calibrate.args"
     )
+    smooth = args.get("smooth", {})
+    allowed(
+        smooth,
+        {
+            "sample_tokens",
+            "num_samples",
+            "sample_offset",
+            "seed",
+            "alphas",
+            "smooth_min",
+            "smooth_max",
+            "minimum_gain",
+            "modules",
+            "ostquant",
+            "flatquant",
+        },
+        "smooth",
+    )
+    learned = {"block_size", "lr", "steps", "loss"}
+    allowed(smooth.get("ostquant", {}), learned, "ostquant")
+    allowed(
+        smooth.get("flatquant", {}),
+        learned | {"learnable_clipping", "reconstruction", "block_tokens"},
+        "flatquant",
+    )
     return adapter.calibration_args(cfg, args)
 
 
 def calibration(comp):
     """Return the collector and required outputs for a parsed CompressionConfig."""
-    from angelslim.compressor.quant.ckpt_convert import needs_hessian, needs_moe_stats
+    from angelslim.compressor.quant.ckpt_convert.convert import build_groups
 
     if comp.name == ["PTQ"]:
         return ("hf" if comp.need_dataset else "none"), False, False
     q = comp.quantization
-    hessian = needs_hessian(q)
-    stats = q.name == "mixed" and needs_moe_stats(q.config_groups)
-    return ("vllm" if hessian or stats else "none"), hessian, stats
+    groups = build_groups(q.config_groups, q.algorithm, q.gptq) if q.name == "mixed" else []
+    hessian = any(g.algorithm == "gptq" for g in groups)
+    stats = any(g.fmt.needs_act_stats for g in groups)
+    plan = any(g.needs_plan for g in groups)
+    return ("vllm" if hessian or stats or plan else "none"), hessian, stats
 
 
 def ptq_targets(config, index, adapter):
@@ -191,8 +228,6 @@ def verify(config, index, max_fallback=None):
     eligible = set()
     for group in built:
         adapter.check_format(group.fmt.name)
-        if group.smooth:
-            raise ValueError("offline Smooth plans cannot be shared by the search cache")
         if group.fmt.group <= 0 and group.algorithm == "gptq":
             raise ValueError(f"{group.name}: GPTQ group size must be positive")
         if group.alphas and group.fmt.name == "int8_channel":
@@ -236,6 +271,47 @@ def verify(config, index, max_fallback=None):
     empty = [name for name, tensors in hits.items() if not tensors]
     if empty:
         raise ValueError(f"zero matched tensors: {empty}")
+    if spec.disable_mtp and any(
+        n.startswith("model.mtp_layers.") for names in hits.values() for n in names
+    ):
+        raise ValueError("disable_mtp conflicts with quantized MTP groups")
+    if any(g.transform == "r1_rot" for g in built):
+        from angelslim.compressor.transform.rotation.r1_rot import make_r1
+
+        make_r1(spec, built)
+    if spec.smooth_plan:
+        from angelslim.compressor.transform.smooth.core.stats_search import (
+            TensorReader,
+            offline_group_specs,
+        )
+
+        reader = TensorReader(spec.model_path, spec.model_name)
+        plans = offline_group_specs(
+            reader,
+            spec.smooth_modules,
+            spec.config_groups,
+            spec.algorithm,
+            spec.gptq,
+            spec.ignore,
+        )
+        selected = {module_name(k) for plan in plans for k in plan["targets"]}
+        requested = {n for g in built if g.needs_plan for n in hits[g.name]}
+        if not selected or selected != requested:
+            raise ValueError("transform plan does not cover the requested targets")
+        options = args.get("smooth", {})
+        for plan in plans:
+            if "qdq" in plan:
+                block = options.get(plan["method"], {}).get("block_size", 128)
+                width = reader.shape(plan["targets"][0])[-1]
+                if type(block) is not int or block <= 0 or width % block:
+                    raise ValueError(f"{plan['name']}: transform block_size must divide {width}")
+        mode = options.get("flatquant", {}).get("reconstruction", "linear")
+        if mode not in ("linear", "block", "subblock"):
+            raise ValueError("invalid flatquant.reconstruction")
+        if mode != "linear":
+            from angelslim.compressor.transform.flatquant_replay import block_groups
+
+            list(block_groups(reader, plans, joint_mlp=mode == "block"))
     policy = config.get("autoquant", {})
     allowed(policy, {"max_fallback_layers", "max_fallback_ratio"}, "autoquant")
     budget = dict(

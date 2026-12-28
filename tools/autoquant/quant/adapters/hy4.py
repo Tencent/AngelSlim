@@ -10,6 +10,10 @@ from .base import Adapter
 
 ARCH = "HYV4VLForConditionalGeneration"
 MODEL_TYPE = "hy_v4_vl"
+FLASH_ARCH = "HYV4FlashVLForConditionalGeneration"
+FLASH_MODEL_TYPE = "hy_v4_flash_vl"
+FLASH_TEXT_TYPE = "hy_v4_flash"
+TEXT_DIMS = ("num_hidden_layers", "hidden_size", "n_routed_experts", "num_experts_per_tok")
 TEXT_ENGINE = {
     "dtype": "bfloat16",
     "trust_remote_code": False,
@@ -19,29 +23,67 @@ TEXT_ENGINE = {
 }
 
 
-def text_options(model):
+def _is_flash(config):
+    text = config.get("text_config")
+    return (
+        (config.get("model_type"), config.get("architectures"))
+        in (
+            (FLASH_TEXT_TYPE, ["HYV4FlashForConditionalGeneration"]),
+            (FLASH_MODEL_TYPE, [FLASH_ARCH]),
+        )
+        and isinstance(config.get("vision_config"), dict)
+        and isinstance(text, dict)
+        and text.get("model_type") == FLASH_TEXT_TYPE
+        and text.get("architectures", ["HYV4FlashForCausalLM"]) == ["HYV4FlashForCausalLM"]
+    )
+
+
+def runtime_architectures(config):
+    """Mirror vLLM's native Flash VL alias only for matching checkpoints."""
+    return [FLASH_ARCH] if _is_flash(config) else config.get("architectures") or []
+
+
+def check_flash_weights(model, config, vllm_version):
+    """Known target loaders validate draft keys even with speculation disabled."""
+    if vllm_version not in ("0.35.0", "0.36.0") or not _is_flash(config):
+        return
+    index = Path(model) / "model.safetensors.index.json"
+    if not index.is_file():
+        return
+    keys = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+    if any(key.startswith("model.dfly_layers.logit_correction.") for key in keys):
+        raise ValueError(
+            f"vLLM {vllm_version} rejects DFly logit_correction weights even in text mode; "
+            "use a build with vllm-project/vllm#77374 or a verified trunk-only checkpoint"
+        )
+
+
+def text_options(model, *, config=None):
     """Select the built-in text implementation without rewriting the checkpoint."""
-    config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
+    if config is None:
+        config = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
     source = config.get("model_type")
     text = config.get("text_config")
-    if (
-        config.get("architectures") != [ARCH]
-        or not isinstance(text, dict)
-        or not isinstance(config.get("vision_config"), dict)
-        or not isinstance(source, str)
-        or not (source == MODEL_TYPE or source.startswith(MODEL_TYPE + "_"))
+    if _is_flash(config):
+        model_type = FLASH_MODEL_TYPE
+    elif (
+        config.get("architectures") == [ARCH]
+        and isinstance(text, dict)
+        and isinstance(config.get("vision_config"), dict)
+        and isinstance(source, str)
+        and (source == MODEL_TYPE or source.startswith(MODEL_TYPE + "_"))
     ):
-        raise ValueError(f"HY4 text mode requires a matching {ARCH} checkpoint")
-    # A version suffix must describe the same VL/text pair. Never route Flash
-    # or an unrelated architecture through the regular HY V4 implementation.
-    suffix = source.removeprefix(MODEL_TYPE)
-    if (
-        suffix == "_"
-        or "flash" in suffix.lower()
-        or text.get("model_type", "hy_v4") != "hy_v4" + suffix
-    ):
-        raise ValueError("inconsistent HY4 outer and text model types")
-    for key in ("num_hidden_layers", "hidden_size", "n_routed_experts", "num_experts_per_tok"):
+        suffix = source.removeprefix(MODEL_TYPE)
+        if (
+            suffix == "_"
+            or "flash" in suffix.lower()
+            or text.get("model_type", "hy_v4") != "hy_v4" + suffix
+        ):
+            raise ValueError("inconsistent HY4 outer and text model types")
+        model_type = MODEL_TYPE
+    else:
+        raise ValueError("HY4 text mode requires a matching HY4 VL or Flash VL checkpoint")
+    for key in TEXT_DIMS:
         value = text.get(key)
         if type(value) is not int or value < 1 or config.get(key, value) != value:
             raise ValueError(f"missing or conflicting HY4 {key}")
@@ -56,10 +98,35 @@ def text_options(model):
     if os.getenv("VLLM_BATCH_INVARIANT") == "1" and text.get("index_topk"):
         raise ValueError("unset VLLM_BATCH_INVARIANT for HY4 sparse MLA on upstream vLLM")
     return {
-        "hf_overrides": {"model_type": MODEL_TYPE},
+        "hf_overrides": {"model_type": model_type},
         "language_model_only": True,
         **TEXT_ENGINE,
     }
+
+
+def verify_text_config(config, parsed):
+    """Confirm the native VL parser preserved the checkpoint's text stack."""
+    text = config["text_config"]
+    resolved = getattr(parsed, "text_config", None)
+    fields = (
+        *TEXT_DIMS,
+        "index_topk",
+        "mlp_layer_types",
+        "indexer_types",
+        "learnable_sink",
+        "swiglu_limit",
+        "enable_ihc",
+        "enable_lm_head_fp32",
+    )
+    flash = _is_flash(config)
+    if flash:
+        fields += ("model_type", "sliding_window", "routed_expert_hidden_size", "engram_layer_ids")
+    if (
+        getattr(parsed, "architectures", None) != runtime_architectures(config)
+        or getattr(parsed, "model_type", None) != (FLASH_MODEL_TYPE if flash else MODEL_TYPE)
+        or any(getattr(resolved, k, None) != text[k] for k in fields if text.get(k) is not None)
+    ):
+        raise ValueError("HY4 text config changed during resolution")
 
 
 def expert_offload(gib):
@@ -76,9 +143,14 @@ def expert_offload(gib):
 
 def verify_text_model(model):
     """Check the live HY4 implementation on calibration and scoring workers alike."""
-    if type(model).__name__ != ARCH or getattr(model, "visual", None) is not None:
+    text = getattr(getattr(model, "config", None), "text_config", None)
+    expected = FLASH_ARCH if getattr(text, "model_type", None) == FLASH_TEXT_TYPE else ARCH
+    if (
+        text is None
+        or type(model).__name__ != expected
+        or getattr(model, "visual", None) is not None
+    ):
         raise ValueError("unexpected HY4 text worker or vision tower loaded")
-    text = model.config.text_config
     check_sinks = getattr(text, "learnable_sink", False)
     clamp = getattr(text, "swiglu_limit", None)
     sinks, experts = [], 0

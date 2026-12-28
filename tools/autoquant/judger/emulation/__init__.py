@@ -13,6 +13,8 @@ from .worker import LinearQDQWorker
 
 __all__ = ["LinearQDQWorker", "is_quantized", "probe_expert_worker"]
 
+MXFP4_A8 = "CompressedTensorsW4A8Mxfp4"
+
 
 def probe_expert_worker():
     from .experts import NVFP4_EXPERTS
@@ -57,7 +59,11 @@ def expert_formats(model):
     formats = set()
     for group in q.get("config_groups", {}).values():
         fmt = group.get("format", q.get("format"))
-        if fmt in names and any(re.search(r"\bexperts\b", t.lower()) for t in group["targets"]):
+        if not any(re.search(r"\bexperts\b", t.lower()) for t in group["targets"]):
+            continue
+        if fmt == "float-quantized" and group["weights"].get("strategy") == "block":
+            formats.add("FP8")
+        elif fmt in names:
             formats.add(names[fmt])
     return formats
 
@@ -82,8 +88,30 @@ def expert_scales(formats, backend, weight_only=None):
     }
 
 
+def mxfp4_linears(q):
+    """Yield packed linear targets and whether they request MXFP8 input rounding."""
+    for group in q.get("config_groups", {}).values():
+        if group.get("format", q.get("format")) != "mxfp4-pack-quantized":
+            continue
+        act = group.get("input_activations")
+        for target in group["targets"]:
+            if re.search(r"\bexperts\b", target.lower()):
+                continue
+            if act is not None and not (
+                act.get("type") == "float"
+                and act.get("num_bits") == 8
+                and act.get("group_size") == 32
+                and act.get("scale_dtype") == "torch.uint8"
+                and act.get("dynamic") is True
+            ):
+                raise ValueError("MXFP4 linear emulation requires weight-only or MXFP8 inputs")
+            yield target, act is not None
+
+
 def has_mxfp8_linear(model):
     q = quantization_config(model)
+    if any(enabled for _, enabled in mxfp4_linears(q)):
+        return True
     for group in q.get("config_groups", {}).values():
         if group.get("format", q.get("format")) == "mxfp8-quantized":
             for target in group["targets"]:

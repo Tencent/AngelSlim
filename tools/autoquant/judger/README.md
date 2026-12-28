@@ -17,7 +17,7 @@ J=tools/autoquant/judger
 RUN_DIR="$PWD/runs/demo"
 MODEL=/path/to/bf16
 python3 "$J/build_val_set.py" --model "$MODEL" --seed 0 --max-tokens 4095 \
-  --input math=/data/validation_math.jsonl --input reasoning=/data/validation_reasoning.jsonl \
+  --input math=/path/to/validation_math.jsonl --input reasoning=/path/to/validation_reasoning.jsonl \
   --out "$RUN_DIR/val.jsonl"
 opts=(--run-dir "$RUN_DIR" --val "$RUN_DIR/val.jsonl" --k 128 --max-model-len 4096 --tp 1)
 python3 "$J/kl_score.py" ref --model "$MODEL" "${opts[@]}"
@@ -53,42 +53,6 @@ Model IDs bind the resolved local path, config and content of tokenizer sidecars
 weight set is SHA-256 hashed when at most 2 GiB in total. Larger checkpoints use shard
 names, sizes and modification times to bound I/O. Keep the model directories immutable;
 this cache key is not an integrity proof for large checkpoints.
-
-## HY V4 VL BF16 and quantized passes
-
-Start with the [text-only setup](../README.md#hy-v4-vl-text-only), including `hy`
-and `kernels`. Use independent, disjoint validation and evaluation files. A prepared
-one-letter benchmark already includes the model's chat template.
-
-```bash
-J="$AQ/judger"
-python3 "$J/build_val_set.py" --model "$MODEL" --input /data/validation.jsonl \
-  --max-tokens 2047 --out "$RUN_DIR/val.jsonl"
-opts=("${hy[@]}" --run-dir "$RUN_DIR" --val "$RUN_DIR/val.jsonl" --k 4096)
-bench=(python3 "$AQ/benchmarks/run.py" --run-dir "$RUN_DIR" --config /data/choices.yaml \
-       --batch-size 1 "${hy[@]}")
-python3 "$J/kl_score.py" ref --model "$MODEL" "${opts[@]}"
-python3 "$J/kl_score.py" score --bf16 --model "$MODEL" "${opts[@]}"
-"${bench[@]}" --baseline --model "$MODEL"
-python3 "$AQ/quant/run_ptq.py" -c "$RUN_DIR/configs/grid.yaml"
-candidate="$RUN_DIR/checkpoints/grid/out"
-python3 "$J/kl_score.py" score --name grid --model "$candidate" "${opts[@]}" "${kernels[@]}"
-"${bench[@]}" --variant grid --model "$candidate" "${kernels[@]}"
-```
-
-Each CLI starts a fresh process. Stop if the BF16 repeat fails, the loaded kernels
-are wrong or tail mass is too large. The top-k above is an example, not a guarantee.
-The common `--bf16-expert-offload-gb` argument is a **per-GPU** host-memory budget.
-Only the unquantized engine receives `cpu_offload_gb`, restricted to the routed
-experts' `w13_weight` and `w2_weight`; packed candidates stay on device. The BF16
-kernel policy is recorded separately as `protocol.bf16_options` on both passes.
-
-The text path disables asynchronous scheduling and uses the built-in VL model
-without the visual tower. Leave `VLLM_BATCH_INVARIANT` unset for sparse MLA.
-Inspect `execution.workers[*].hy4_text` for the number of attention sinks and MoE
-layers. If learned sinks are configured, all layers must have live FP32 sinks and
-the prefill path must apply them. Check `swiglu_limit` against the model configuration.
-This verifies execution, not equivalence to an HF model.
 
 ## Score a candidate
 

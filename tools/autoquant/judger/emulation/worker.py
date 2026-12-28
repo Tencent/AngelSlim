@@ -34,6 +34,15 @@ class LinearQDQWorker:
             raise ValueError("runtime QDQ requires a fresh worker")
         self._autoquant_probe = install(self.get_model(), modes)
 
+    def autoquant_install_transforms(self, checkpoint, targets, model_name):
+        from angelslim.compressor.transform.linear_transforms import install_online
+
+        if not self.vllm_config.model_config.enforce_eager:
+            raise ValueError("online activation transforms require eager execution")
+        return install_online(
+            self.get_model(), checkpoint=checkpoint, targets=targets, model_name=model_name
+        )
+
     def autoquant_install_linear_qdq(self):
         from .mxfp8 import install_linear_hooks
 

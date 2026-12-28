@@ -67,7 +67,7 @@ class HessianStore:
                     return hit
         return None
 
-    def get_hinv(self, name, device, damp=None, input_scale=None):
+    def get_hinv(self, name, device, damp=None, input_scale=None, *, input_blocks=None):
         """Upper Cholesky of the damped inverse Hessian, or None if H is missing or not PD."""
         entry = self.entry(name)
         if entry is None:
@@ -76,6 +76,9 @@ class HessianStore:
         slot = (entry["group"], entry.get("expert"), damp)
         if input_scale is not None:
             slot += (name, input_scale.detach().cpu().float().contiguous().numpy().tobytes())
+        if input_blocks is not None:
+            # A shared expert Hessian may be used with different projection bases.
+            slot += (input_blocks,)
         if slot in self._not_pd:
             return None
         hit = self._cache.get(slot)
@@ -91,10 +94,17 @@ class HessianStore:
             if (
                 scale.shape != (H.shape[-1],)
                 or not torch.isfinite(scale).all()
-                or (scale <= 0).any()
+                or (scale == 0).any()
+                or (input_blocks is None and (scale < 0).any())
             ):
                 raise ValueError(f"invalid Smooth input scale: {name}")
             H = H / scale[:, None] / scale[None, :]
+        if input_blocks is not None:
+            from ....transform.linear_transforms import right_blocks
+
+            # X' = X P requires P.T H P before damping, not a rotated Cholesky factor.
+            blocks = input_blocks.to(device=device, dtype=H.dtype)
+            H = right_blocks(right_blocks(H, blocks).T, blocks)
         H.diagonal().add_(damp * H.diagonal().mean())
         try:
             hinv = torch.cholesky_inverse(torch.linalg.cholesky(H))

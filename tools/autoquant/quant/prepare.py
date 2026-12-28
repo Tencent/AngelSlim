@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2025 Tencent Inc. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare local AngelSlim PTQ JSONL from text, rendered rollouts or chat messages."""
+"""Prepare or mix local AngelSlim PTQ JSONL from text, rollouts or chat messages."""
 
 import argparse
 import hashlib
@@ -11,10 +11,13 @@ import os
 import random
 import re
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+import yaml
 
 
 def jsonl(path):
@@ -308,11 +311,68 @@ def prepare(args):
         print(f"truncated {truncated} text rows with --truncate {truncate}", file=sys.stderr)
 
 
+def matches(row, where):
+    for key, expected in where.items():
+        choices = expected if isinstance(expected, list) else [expected]
+        value = bool(row.get("images")) if key == "images" else row.get(key)
+        if value is None or not any(fnmatchcase(str(value), str(c)) for c in choices):
+            return False
+    return True
+
+
+def interleave(buckets):
+    """Keep prefixes representative even if a collector reaches its row limit early."""
+    sizes = [len(b) for b in buckets]
+    total = sum(sizes)
+    taken = [0] * len(sizes)
+    for k in range(1, total + 1):
+        i = max(
+            (j for j in range(len(sizes)) if taken[j] < sizes[j]),
+            key=lambda j: sizes[j] * k - taken[j] * total,
+        )
+        yield buckets[i][taken[i]]
+        taken[i] += 1
+
+
+def mix(spec_path, out):
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    used, buckets = defaultdict(set), []
+    for i, pick in enumerate(spec["picks"]):
+        path = (spec_path.parent / pick["src"]).resolve()
+        if path == out.resolve():
+            raise ValueError("mix output must differ from all sources")
+        count = pick["n"]
+        if not isinstance(count, int) or count < 0:
+            raise ValueError("picks[].n must be a nonnegative integer (0 = all)")
+        rows = (
+            (idx, row)
+            for idx, row in enumerate(jsonl(path))
+            if idx not in used[path] and matches(row, pick.get("where", {}))
+        )
+        bucket = []
+        for idx, row in sample(rows, count, spec.get("seed", 0) + i):
+            if not row.get("applied_message"):
+                raise ValueError(f"{path}: run tools/autoquant/quant/prepare.py first")
+            used[path].add(idx)
+            bucket.append((path, {**row, "source": pick.get("name") or row["source"]}))
+        if not bucket:
+            raise ValueError(f"no matching data for pick {i}: {path}")
+        buckets.append(bucket)
+
+    for path, row in interleave(buckets):
+        row["images"] = [
+            save_image(img, path.parent / "images", out.parent / "images")
+            for img in row.get("images", [])
+        ]
+        yield row
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("--src", type=Path, help="local JSONL")
     src.add_argument("--dataset", help="HF dataset ID or local save_to_disk directory")
+    src.add_argument("--mix", type=Path, help="source quotas YAML to interleave prepared JSONL")
     parser.add_argument("--subset")
     parser.add_argument("--revision")
     parser.add_argument("--split", default="train")
@@ -341,6 +401,12 @@ def main(argv=None):
     )
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
+    if args.mix:
+        try:
+            write_jsonl(args.out, mix(args.mix, args.out))
+        except (ValueError, OSError, KeyError, yaml.YAMLError) as exc:
+            parser.error(str(exc))
+        return
     if args.num_samples < 0 or args.ctx < 1:
         parser.error("--num-samples must be nonnegative and --ctx positive")
     if args.limit is not None and (args.limit < 1 or args.num_samples > args.limit):

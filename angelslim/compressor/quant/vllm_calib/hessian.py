@@ -22,6 +22,7 @@ The CLI lives in ``hessian_collect``: the hook functions below are shipped to vL
 reference, so they must not be defined in the module that runs as ``__main__``."""
 
 import json
+import math
 import os
 import re
 import zlib
@@ -78,9 +79,13 @@ class HessianCollector:
         self.row_stride = max(_env_int("VLLM_HESSIAN_ROW_STRIDE", 1), 1)
         # Groups with too few rows are dropped (rank deficient) so the quantizer falls back.
         self.min_tokens_factor = _env_int("VLLM_HESSIAN_MIN_TOKENS_FACTOR", 2)
+        self.gate_weight = os.getenv("VLLM_HESSIAN_GATE_WEIGHT", "off")
+        self.gate_power = float(os.getenv("VLLM_HESSIAN_GATE_POWER", "1"))
+        self.token_weights = None
 
         self.H = {}  # group -> [d, d] or [n_experts, d, d] float32, owner only
         self.counts = {}  # group -> int, or group -> [n_experts] list
+        self.wsum = {}  # (group, expert) -> mass; the rank floor still uses raw row counts
         self.dims = {}
         self.per_expert = set()
         # Online smooth: down_proj weight has s baked in, so serving multiplies the input by 1/s;
@@ -148,18 +153,20 @@ class HessianCollector:
         ]
         return True
 
-    def _prepare(self, group, x, sharded):
-        """Flatten, subsample and (if sharded) all_gather x; the owner's [rows, d] fp32, else None.
-        Every rank must reach the collective, so it runs before the owner check."""
+    def _prepare(self, group, x, sharded, w):
+        """Subsample rows together. Only the activations need a TP gather."""
         flat = x.reshape(-1, x.shape[-1])
-        if self.row_stride > 1:
-            flat = flat[:: self.row_stride]
+        if w is not None:
+            if w.numel() != flat.shape[0]:
+                raise ValueError(f"{group}: {flat.shape[0]} rows but {w.numel()} weights")
+            w = w.reshape(-1)[:: self.row_stride]
+        flat = flat[:: self.row_stride]
         owner = self.owner(group)
         if sharded and self.tp is not None and self.tp_size > 1:
             flat = self.tp.all_gather(flat.contiguous(), dim=-1)
         if self.tp_rank != owner:
-            return None
-        return flat.float()
+            return None, None
+        return flat.float(), None if w is None else w.to(device=flat.device, dtype=torch.float32)
 
     def _alloc(self, group, shape, dim, device=None):
         """Allocate an accumulator and log the rank's running footprint."""
@@ -173,16 +180,23 @@ class HessianCollector:
         )
         return H
 
-    def _accumulate(self, group, target, xf, count_key=None):
-        """Running mean of x x^T (not a sum) to keep fp32 precision bounded."""
+    def _accumulate(self, group, target, xf, w, count_key=None):
+        """Running weighted mean, independent of prefill chunk boundaries."""
         rows = xf.shape[0]
-        prev = self.counts[group] if count_key is None else self.counts[group][count_key]
-        total = prev + rows
-        target.mul_(prev / total).add_(xf.T @ xf, alpha=1.0 / total)
+        key = (group, count_key)
+        prev = self.wsum.get(key, 0)
+        total = prev + (rows if w is None else float(w.sum()))
+        if not math.isfinite(total):
+            raise ValueError(f"{group}: non-finite Hessian weights")
+        if total > prev:
+            if w is not None:
+                xf = xf * w.sqrt().unsqueeze(1)
+            target.mul_(prev / total).add_(xf.T @ xf, alpha=1.0 / total)
+        self.wsum[key] = total
         if count_key is None:
-            self.counts[group] = total
+            self.counts[group] += rows
         else:
-            self.counts[group][count_key] = total
+            self.counts[group][count_key] += rows
 
     def _rows_used(self, x):
         rows = x.numel() // x.shape[-1]
@@ -259,29 +273,47 @@ class HessianCollector:
             st["min"] = min(st["min"], float(xf.min()))
             st["max"] = max(st["max"], float(xf.max()))
 
-    def observe(self, group, x, sharded, expert_fanout=None):
+    def moe_row_weights(self, ids, gates):
+        """Split each token's mass over its selected experts in kernel row order."""
+        token = self.token_weights.current if self.token_weights is not None else None
+        if token is not None and token.numel() != ids.shape[0]:
+            raise ValueError("MoE token count does not match the weighted prefill")
+        if self.gate_weight == "router":
+            if not isinstance(gates, torch.Tensor) or gates.shape != ids.shape:
+                raise ValueError("gate_weight=router requires topk_weights matching topk_ids")
+            w = gates.detach().float().clamp_min(0).pow(self.gate_power)
+            total = w.sum(dim=1, keepdim=True)
+            w = torch.where(total == 0, 1.0 / ids.shape[1], w / total)
+            return w if token is None else w * token[:, None]
+        if token is not None:
+            return (token / ids.shape[1])[:, None].expand_as(ids)
+        return None
+
+    def observe(self, group, x, sharded, expert_fanout=None, w=None):
         """Accumulate one H over ``x``; ``expert_fanout`` makes it serve that many experts."""
         if not self._admits(group, self._rows_used(x)):
             return
         if expert_fanout:
             self.expert_fanout[group] = expert_fanout
-        xf = self._prepare(group, x, sharded)
+        elif self.token_weights is not None:
+            w = self.token_weights.current
+        xf, w = self._prepare(group, x, sharded, w)
         if xf is None:
             return
         dim = xf.shape[-1]
         if group not in self.H:
             self.H[group] = self._alloc(group, (dim, dim), dim, xf.device)
             self.counts[group] = 0
-        self._accumulate(group, self.H[group], xf)
+        self._accumulate(group, self.H[group], xf, w)
 
-    def observe_per_expert(self, group, x, expert_ids, n_experts, sharded):
+    def observe_per_expert(self, group, x, expert_ids, n_experts, sharded, w=None):
         """Accumulate one H per expert (MoE ``down_proj``), splitting ``x`` by ``expert_ids``."""
         ids = expert_ids.reshape(-1)
         if self.row_stride > 1:
             ids = ids[:: self.row_stride]
         if not self._admits_per_expert(group, ids, n_experts):
             return
-        xf = self._prepare(group, x, sharded)
+        xf, w = self._prepare(group, x, sharded, w)
         if xf is None:
             return
         dim = xf.shape[-1]
@@ -292,13 +324,16 @@ class HessianCollector:
         for e in ids.unique().tolist():
             if e < 0 or e >= n_experts:
                 continue
-            rows_e = xf[ids == e]
+            mask = ids == e
+            rows_e = xf[mask]
             if rows_e.shape[0] == 0:
                 continue
-            self._accumulate(group, self.H[group][e], rows_e, count_key=e)
+            self._accumulate(group, self.H[group][e], rows_e, None if w is None else w[mask], e)
 
     def dump(self, out_dir):
         """Write this rank's H to ``out_dir`` and return the meta for merging."""
+        if self.token_weights is not None:
+            self.token_weights.check_complete()
         os.makedirs(out_dir, exist_ok=True)
         from safetensors.torch import save_file
 
@@ -310,7 +345,9 @@ class HessianCollector:
             floor = self.min_tokens_factor * dim
             if group in self.per_expert:
                 counts = self.counts[group]
-                keep = [e for e, c in enumerate(counts) if c >= floor]
+                keep = [
+                    e for e, c in enumerate(counts) if c >= floor and self.wsum.get((group, e))
+                ]
                 if not keep:
                     continue
                 save_file({"H": H.cpu().contiguous()}, os.path.join(out_dir, fname))
@@ -333,7 +370,7 @@ class HessianCollector:
                     flush=True,
                 )
             else:
-                if self.counts[group] < floor:
+                if self.counts[group] < floor or not self.wsum[group, None]:
                     continue
                 save_file({"H": H.cpu().contiguous()}, os.path.join(out_dir, fname))
                 groups[group] = {
@@ -409,12 +446,12 @@ class LinearHessianHook:
             observe(self.layer_name, act, sharded=self.sharded)
 
 
-def _gptq_moe_observer(stage, hidden_states, topk_ids, global_num_experts, w1):
+def _gptq_moe_observer(stage, hidden_states, topk_ids, global_num_experts, w1, topk_weights=None):
     name = getattr(w1, "_gptq_layer_name", None)
-    observe_moe(stage, hidden_states, topk_ids, global_num_experts, name)
+    observe_moe(stage, hidden_states, topk_ids, global_num_experts, name, topk_weights)
 
 
-def setup_hessian_hooks(model):
+def setup_hessian_hooks(model, *, token_weights=None):
     """``apply_model`` entry point: register Linear hooks and tag each MoE layer's
     ``w13_weight`` (the only layer object ``TritonExperts.apply`` receives) with its name."""
     from vllm.model_executor.layers.linear import LinearBase
@@ -454,11 +491,17 @@ def setup_hessian_hooks(model):
 
     if moe:
         hooks.install()
-        hooks.register_observer(_gptq_moe_observer)
+        hooks.register_observer(_gptq_moe_observer, with_weights=True)
+
+    linear_count = len(handles)
+    if token_weights is not None:
+        col.token_weights = token_weights
+        handles.append(model.register_forward_pre_hook(token_weights, with_kwargs=True))
+        handles.append(model.register_forward_hook(token_weights.clear))
 
     model._gptq_hessian_hooks = handles
     return (
-        f"hessian: {len(handles)} linear hooks ({skipped} linears filtered out), "
+        f"hessian: {linear_count} linear hooks ({skipped} linears filtered out), "
         f"{moe} MoE layers tagged, owner rank {col.tp_rank}/{col.tp_size}"
     )
 
@@ -479,7 +522,7 @@ def setup_hessian_hooks_on_draft(worker):
     return "draft " + str(setup_hessian_hooks(draft_model))
 
 
-def observe_moe(stage, hidden_states, topk_ids, global_num_experts, layer_name):
+def observe_moe(stage, hidden_states, topk_ids, global_num_experts, layer_name, topk_weights=None):
     """Called from ``TritonExperts.apply``: one shared H per layer for ``gate_up_proj`` (expert
     inputs agree closely; 2.8 TB -> 11 GB), one H per expert for ``down_proj`` (they do not)."""
     if not hessian_enabled() or layer_name is None:
@@ -495,6 +538,8 @@ def observe_moe(stage, hidden_states, topk_ids, global_num_experts, layer_name):
         rows_hs = hidden_states.shape[0]
         rows_topk, top_k = topk_ids.shape[0], topk_ids.shape[1]
         flat_ids = topk_ids.reshape(-1)
+        col = get_collector()
+        weights = col.moe_row_weights(topk_ids, topk_weights)
 
         if rows_hs == rows_topk:
             # gate_up_proj: [num_tokens, hidden]; expand to top_k rows to match flat_ids.
@@ -513,14 +558,15 @@ def observe_moe(stage, hidden_states, topk_ids, global_num_experts, layer_name):
         if stage == "down_proj":
             # Replay serving's online smooth (1/s) IN PLACE: the weight is baked W_down*s, so
             # the real forward needs it and H/absmax must see the smoothed activation.
-            col = get_collector()
             col.apply_smooth(group, flat_hidden, flat_ids)
             col.observe_moe_stats(group, flat_hidden)
-            observe_per_expert(group, flat_hidden, flat_ids, global_num_experts, sharded=True)
+            col.observe_per_expert(group, flat_hidden, flat_ids, global_num_experts, True, weights)
         else:
             # gate_up_proj input is TP-replicated and unsmoothed; still record absmax.
-            get_collector().observe_moe_stats(group, flat_hidden)
-            observe(group, flat_hidden, sharded=False, expert_fanout=global_num_experts)
+            col.observe_moe_stats(group, hidden_states)
+            col.observe(
+                group, flat_hidden, sharded=False, expert_fanout=global_num_experts, w=weights
+            )
 
 
 def dump_hessian_stats(model):

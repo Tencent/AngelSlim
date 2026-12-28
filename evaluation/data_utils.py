@@ -63,6 +63,33 @@ def _sha256(path):
     return checksum.hexdigest()
 
 
+def linear_transforms(config):
+    """Validate the checkpoint's online activation contract before loading weights."""
+    if "angelslim_linear_transforms" not in config:
+        return None
+    spec = config["angelslim_linear_transforms"]
+    if not isinstance(spec, dict) or spec.get("file") != "angelslim/linear_transforms.safetensors":
+        raise ValueError("invalid AngelSlim linear transform sidecar")
+    text(spec.get("model_name"), "linear transform model_name")
+    for key in ("architectures", "targets"):
+        names = spec.get(key)
+        if (
+            not isinstance(names, list)
+            or not names
+            or any(not isinstance(name, str) or not name.strip() for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError(f"invalid linear transform {key}")
+    return spec
+
+
+def original_config(config):
+    """Resolve the original architecture without changing the exported checkpoint."""
+    if online := linear_transforms(config):
+        return {**config, "architectures": online["architectures"]}
+    return config
+
+
 def model_id(path):
     """Content identity for sidecars and small models; stat large weight sets.
 
@@ -72,6 +99,8 @@ def model_id(path):
     path = Path(path).resolve()
     config = read_json(path / "config.json")
     sidecars, weights = [], []
+    if online := linear_transforms(config):
+        sidecars.append((online["file"], _sha256(path / online["file"])))
     for f in sorted(path.iterdir()):
         if not f.is_file() or f.name == "config.json":
             continue
@@ -206,8 +235,12 @@ def chat_options(model, no_thinking):
         return {}
     path = model / "config.json"
     if path.is_file():
-        config = read_json(path)
-        if config.get("architectures") == ["HYV4VLForConditionalGeneration"]:
+        config = original_config(read_json(path))
+        if config.get("architectures") in (
+            ["HYV4VLForConditionalGeneration"],
+            ["HYV4FlashForConditionalGeneration"],
+            ["HYV4FlashVLForConditionalGeneration"],
+        ):
             return {"reasoning_effort": "no_think"}
     return {"enable_thinking": False}
 

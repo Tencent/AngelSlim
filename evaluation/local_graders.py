@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import operator
 import re
 from difflib import SequenceMatcher
@@ -127,17 +128,17 @@ def math_equal(prediction: str, gold: str) -> bool:
         return False
 
 
-def extract_json_value(text: str):
+def extract_json_value(text: str, *, default=None):
     """Parse a JSON value from raw model text, preferring fenced or trailing JSON."""
     if not isinstance(text, str) or not text.strip():
-        return None
+        return default
     stripped = text.strip()
     fence = re.search(r"```(?:json)?\s*([\s\S]*?)```", stripped, re.IGNORECASE)
     if fence:
         stripped = fence.group(1).strip()
     try:
         return json.loads(stripped)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         pass
     for opener, closer in (("[", "]"), ("{", "}")):
         start = stripped.find(opener)
@@ -145,19 +146,33 @@ def extract_json_value(text: str):
         if start >= 0 and end > start:
             try:
                 return json.loads(stripped[start : end + 1])
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
-    return None
+    return default
+
+
+def _same_json(got, target):
+    # Python treats booleans as integers, including inside lists and objects.
+    if isinstance(got, bool) or isinstance(target, bool):
+        return got is target
+    if isinstance(got, dict) and isinstance(target, dict):
+        return got.keys() == target.keys() and all(
+            _same_json(got[k], v) for k, v in target.items()
+        )
+    if isinstance(got, list) and isinstance(target, list):
+        return len(got) == len(target) and all(_same_json(a, b) for a, b in zip(got, target))
+    if isinstance(got, float) and not math.isfinite(got):
+        return False
+    return got == target
 
 
 def json_equal(prediction: str, gold: str) -> bool:
     """Compare canonical JSON values; gold must be valid JSON."""
     try:
         target = json.loads(gold) if isinstance(gold, str) else gold
-    except json.JSONDecodeError:
+        return _same_json(extract_json_value(prediction, default=object()), target)
+    except (ValueError, RecursionError):
         return False
-    got = extract_json_value(prediction)
-    return got == target
 
 
 def exact_match(prediction: str, gold: str) -> bool:

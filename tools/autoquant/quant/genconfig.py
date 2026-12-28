@@ -162,6 +162,14 @@ def configure_collection(cfg, adapter, *, template=False):
         calib["args"] = calibration_args(cfg, adapter)
     parsed = SlimConfigParser()._get_configs(cfg)
     backend, hessian, _ = calibration(parsed.compression_config)
+    if calib and any(k.startswith(("token_weight", "gate_weight")) for k in calib["args"]):
+        from angelslim.compressor.quant.vllm_calib.hessian_collect import (
+            hessian_weighting,
+        )
+
+        weighting = hessian_weighting(calib["args"], calib.get("max_num_seqs", 1))
+        if not template and weighting and not hessian:
+            raise ValueError("Hessian weighting requires a GPTQ group")
     if comp["quantization"]["name"] == "mixed":
         workers = parsed.compression_config.quantization.num_workers
         if type(workers) is not int or workers < 1:
@@ -181,7 +189,8 @@ def configure_collection(cfg, adapter, *, template=False):
         return
     if backend == "none":
         cfg.pop("dataset", None)
-        comp.pop("calibrate", None)
+        if not (calib and "r1_rot" in calib["args"]):
+            comp.pop("calibrate", None)
     elif not Path((cfg.get("dataset") or {}).get("data_path") or "").is_file():
         raise ValueError("missing prepared data; set dataset.data_path or supply --data")
 
@@ -224,8 +233,9 @@ def apply_fallback(quant, selected, fmt, hits):
     if len(sources) != 1:
         raise ValueError("fallback_layers must select experts from one source group")
     source = groups[sources.pop()]
-    if source["format"] not in PACKED_FIELDS or fmt not in ("mxfp8", "fp8_block", "int8_channel"):
-        raise ValueError("fallback_layers requires packed experts and an 8-bit fallback_format")
+    packed = source["format"] in PACKED_FIELDS and fmt in ("mxfp8", "fp8_block", "int8_channel")
+    if not packed and (source["format"], fmt) != ("fp8_block", "mxfp8"):
+        raise ValueError("fallback_layers requires packed to 8-bit or block FP8 to MXFP8 experts")
     name = f"moe_{fmt}_fallback"
     if name in groups:
         raise ValueError(f"reserved fallback group: {name}")
@@ -261,7 +271,15 @@ def candidate(config, variant, save, hits, experts, fallback_format):
             quant["ignore_layers"].extend("re:" + re.escape(m) + "$" for m in sorted(skip))
         return cfg
 
-    allowed(variant, {"groups", "fallback_layers", "comment"}, save.name)
+    allowed(variant, {"groups", "fallback_layers", "comment", "calibrate"}, save.name)
+    if "calibrate" in variant:
+        calib = variant["calibrate"]
+        allowed(calib, {"max_num_seqs", "args"}, f"{save.name}.calibrate")
+        allowed(calib.get("args", {}), CALIB_ARGS, f"{save.name}.calibrate.args")
+        runtime = cfg["compression"]["calibrate"]
+        if "max_num_seqs" in calib:
+            runtime["max_num_seqs"] = calib["max_num_seqs"]
+        runtime["args"].update(calib.get("args", {}))
     groups = quant["config_groups"]
     allowed(variant.get("groups", {}), groups, save.name + ".groups")
     for name, params in variant.get("groups", {}).items():

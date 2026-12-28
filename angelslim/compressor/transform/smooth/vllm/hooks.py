@@ -17,7 +17,6 @@ down_proj via ``vllm_calib.hooks``, and TP-aware stats retrieval. Registered thr
 ``llm.apply_model`` by ``smooth.vllm.collect``."""
 
 import os
-import re
 from collections import defaultdict
 
 import torch
@@ -25,8 +24,9 @@ import torch
 from .....utils import rank_world
 from .....utils.utils import find_modules
 from ....quant.vllm_calib import hooks as moe_hook
+from ...moe_transforms import sample_moe
 from ..core.tensor_math import per_channel_absmax
-from ..struct import get_hook_spec, resolve_model_name
+from ..struct import get_hook_sources, hook_input, learned_layout, resolve_model_name
 from .moe_inject import (
     set_moe_collect_alpha_search,
     set_moe_collect_smooth,
@@ -209,6 +209,7 @@ def setup_smooth_hooks(
     num_hidden_layers=None,
     image_embeds_dir=None,
     stat_names=None,
+    replay_names=None,
 ):
     """Register smooth hooks on the model to collect per-channel absmax
     and EMA stats.
@@ -256,15 +257,18 @@ def setup_smooth_hooks(
                     os.environ.pop("VLLM_IMAGE_EMBEDS_DIR", None)
                 else:
                     os.environ["VLLM_IMAGE_EMBEDS_DIR"] = previous
-        return _setup_offline_hooks(
-            model, model_name, sample_tokens, seed, num_hidden_layers, stat_names
-        )
+        try:
+            return _setup_offline_hooks(
+                model, model_name, sample_tokens, seed, num_hidden_layers, stat_names, replay_names
+            )
+        except Exception:
+            remove_smooth_hooks(model, model_name=model_name)
+            raise
 
     try:
         from vllm.model_executor.layers.attention import Attention
     except ImportError:
         from vllm.attention.layer import Attention
-    from vllm.model_executor.layers.fused_moe.layer import FusedMoE
     from vllm.model_executor.layers.linear import LinearBase
 
     # ------------------------------------------------------------------
@@ -279,7 +283,7 @@ def setup_smooth_hooks(
             for name, module in all_linear.items()
             if name.split(".")[-1] == "down_proj"
         }
-    moe_layers = find_modules(model, [FusedMoE]) if collect_moe else {}
+    moe_layers = moe_hook.find_moe_layers(model) if collect_moe else {}
 
     # ------------------------------------------------------------------
     # EP (Expert Parallelism) check: smooth stat collection is NOT
@@ -480,12 +484,7 @@ def setup_smooth_alpha_search_hooks(
     # --- MoE (kernel injection) ---
     moe_count = 0
     if collect_moe:
-        try:
-            from vllm.model_executor.layers.fused_moe.layer import FusedMoE
-
-            moe_layers = find_modules(model, [FusedMoE])
-        except ImportError:
-            moe_layers = {}
+        moe_layers = moe_hook.find_moe_layers(model)
 
         if moe_layers:
             os.environ["VLLM_MOE_COLLECT_ALPHA_SEARCH"] = "1"
@@ -650,7 +649,7 @@ def print_smooth_stats(model, max_rows=20):
 
 
 class OfflineInputAbsmaxHook:
-    """Collect channel absmax and a bounded uniform token sample."""
+    """Collect channel absmax and a bounded sample with row-aligned replay inputs."""
 
     def __init__(self, name, stats, samples, sample_tokens, seed=42):
         if sample_tokens <= 0:
@@ -660,10 +659,13 @@ class OfflineInputAbsmaxHook:
         self.generator = torch.Generator(device="cpu").manual_seed(seed)
         self.priorities = torch.empty(0, device="cpu")
 
-    def collect(self, x):
+    def collect(self, x, **aligned):
         if not isinstance(x, torch.Tensor) or not x.numel():
             return
         flat = x.detach().reshape(-1, x.shape[-1])
+        for key, tensor in aligned.items():
+            if tensor.ndim != 2 or tensor.shape[0] != flat.shape[0]:
+                raise ValueError(f"{self.name}.{key}: expected {flat.shape[0]} aligned rows")
         slot = self.stats[self.name]
         current = flat.float().abs().amax(0)
         slot["absmax"] = (
@@ -674,51 +676,90 @@ class OfflineInputAbsmaxHook:
         # Matching seeds/call shapes select the same rows across TP ranks.
         priorities = torch.rand(flat.shape[0], generator=self.generator, device="cpu")
         priority, indices = priorities.topk(min(self.sample_tokens, flat.shape[0]))
-        rows = flat.index_select(0, indices.to(flat.device)).to(device="cpu", dtype=torch.bfloat16)
-        if self.samples[self.name] is not None:
-            rows = torch.cat((self.samples[self.name], rows))
-            priority = torch.cat((self.priorities, priority))
+        indices = indices.to(flat.device)
+        priority = torch.cat((self.priorities, priority))
         self.priorities, keep = priority.topk(min(self.sample_tokens, priority.numel()))
-        self.samples[self.name] = rows[keep].contiguous()
+
+        def store(name, tensor, dtype):
+            rows = tensor.detach().index_select(0, indices).to(device="cpu", dtype=dtype)
+            if (previous := self.samples.get(name)) is not None:
+                rows = torch.cat((previous, rows))
+            self.samples[name] = rows.index_select(0, keep)
+
+        store(self.name, flat, torch.bfloat16)
+        for key, tensor in aligned.items():
+            store(f"{self.name}.{key}", tensor, tensor.dtype)
 
 
-def _setup_offline_hooks(model, model_name, sample_tokens, seed, num_hidden_layers, stat_names):
+def _register_pre_gate(before, after, hook):
+    """Pair the ungated attention output with the actual projection input."""
+    pending = None
+
+    def remember(module, inputs, output):
+        nonlocal pending
+        if pending is not None or not isinstance(output, torch.Tensor):
+            raise RuntimeError(f"{hook.name}: unexpected attention output dispatch")
+        pending = output.detach().clone()
+
+    def capture(module, inputs, kwargs):
+        nonlocal pending
+        x = hook_input(hook.name, inputs, kwargs)
+        if pending is None or not isinstance(x, torch.Tensor) or pending.shape != x.shape:
+            raise RuntimeError(f"{hook.name}: missing or misaligned pre-gate output")
+        hook.collect(x, pre_gate=pending)
+        pending = None
+
+    return (
+        before.register_forward_hook(remember),
+        after.register_forward_pre_hook(capture, with_kwargs=True),
+    )
+
+
+def _setup_offline_hooks(
+    model, model_name, sample_tokens, seed, num_hidden_layers, stat_names, replay_names=None
+):
     if sample_tokens <= 0:
         raise ValueError("sample_tokens must be positive")
     remove_smooth_hooks(model, model_name=model_name)
-    modules = {}
-    for runtime_name, module in model.named_modules():
-        if any(
-            part.startswith(("mtp", "draft", "dfly", "visual", "vit"))
-            for part in runtime_name.split(".")
-        ):
-            continue
-        match = re.search(r"(?:^|\.)(model\.layers\.(\d+)\.self_attn(?:\..+)?)$", runtime_name)
-        if match is None or (num_hidden_layers is not None and int(match[2]) >= num_hidden_layers):
-            continue
-        if match[1] in modules:
-            raise ValueError(f"duplicate logical Smooth module: {match[1]}")
-        modules[match[1]] = module
-    if stat_names is None:
-        stat_names = {n for n in modules if n.endswith((".linear_gate", ".o_proj"))}
-        stat_names.update(
-            n.removesuffix("o_proj") + "kv_b_proj"
-            for n in list(stat_names)
-            if n.endswith(".o_proj")
-        )
-    sources = {name: get_hook_spec(model_name, name, modules) for name in sorted(set(stat_names))}
-    for name, (source, output_hook, mode) in sources.items():
-        module = modules[source]
+    layout = learned_layout(model_name)
+    moe_names = set()
+    if stat_names is not None:
+        stat_names = set(stat_names)
+        moe_names = {name for name in stat_names if name.split(".", 3)[-1] in layout.experts}
+        stat_names -= moe_names
+    modules, sources = get_hook_sources(model_name, model, num_hidden_layers, stat_names)
+    for name in sorted(moe_names):
+        # TP replicates routed inputs and shards the intermediate channels.
+        owner, stage = name.rsplit(".", 1)
+        sources[name] = (owner, False, "concat" if stage == "down_proj" else "max")
+    hooks = {}
+    replay = set(sources) if replay_names is None else set(replay_names)
+    for name, (_, _, mode) in sources.items():
         model._offline_smooth_stats[name] = dict(absmax=None, call_count=0, tokens=0)
         model._offline_smooth_samples[name] = None
         model._offline_smooth_modes[name] = mode
-        hook = OfflineInputAbsmaxHook(
+        hooks[name] = OfflineInputAbsmaxHook(
             name,
             model._offline_smooth_stats,
             model._offline_smooth_samples,
             sample_tokens,
             seed,
         )
+        hooks[name].collect_routes = name in replay
+    if moe_names:
+        routed = {name: hooks[name] for name in moe_names}
+        model._offline_smooth_handles.extend(sample_moe(model, routed, num_hidden_layers))
+    for name, (source, output_hook, _) in sources.items():
+        if name in moe_names:
+            continue
+        module, hook = modules[source], hooks[name]
+        if name in replay:
+            before = layout.pre_gate_source(
+                name, modules, replay, required=replay_names is not None
+            )
+            if before is not None:
+                model._offline_smooth_handles.extend(_register_pre_gate(before, module, hook))
+                continue
         if output_hook:
 
             def capture(module, inputs, output, hook=hook):
@@ -728,10 +769,7 @@ def _setup_offline_hooks(model, model_name, sample_tokens, seed, num_hidden_laye
         else:
 
             def capture(module, inputs, kwargs, hook=hook, source=source):
-                if source.endswith(".self_attn"):
-                    x = inputs[1] if len(inputs) > 1 else kwargs.get("hidden_states")
-                else:
-                    x = inputs[0] if inputs else kwargs.get("x", kwargs.get("hidden_states"))
+                x = hook_input(source, inputs, kwargs)
                 if not isinstance(x, torch.Tensor):
                     raise ValueError(f"Missing tensor input for Smooth target {hook.name}")
                 hook.collect(x)
@@ -749,6 +787,9 @@ def _get_offline_stats(model, samples_output):
     result, tensors = {}, {}
     for name in sorted(stats):
         slot = stats[name]
+        pre_gate = samples.get(name + ".pre_gate")
+        ids = samples.get(name + ".topk_ids")
+        weights = samples.get(name + ".topk_weights")
         if tp.world_size > 1:
             # Check rank agreement before shape-dependent gathers.
             meta = torch.tensor(
@@ -757,6 +798,9 @@ def _get_offline_stats(model, samples_output):
                     slot["tokens"],
                     0 if samples[name] is None else samples[name].shape[0],
                     0 if slot["absmax"] is None else slot["absmax"].numel(),
+                    0 if pre_gate is None else pre_gate.numel(),
+                    0 if ids is None else ids.numel(),
+                    0 if weights is None else weights.numel(),
                 ],
                 device=next(model.parameters()).device,
                 dtype=torch.int64,
@@ -772,6 +816,8 @@ def _get_offline_stats(model, samples_output):
             if model._offline_smooth_modes[name] == "concat":
                 value = tp.all_gather(value, dim=0)
                 rows = tp.all_gather(rows, dim=1)
+                if pre_gate is not None:
+                    pre_gate = tp.all_gather(pre_gate.to(value.device), dim=1)
             else:
                 import torch.distributed as dist
 
@@ -783,6 +829,12 @@ def _get_offline_stats(model, samples_output):
         )
         if tp.rank_in_group == 0:
             tensors[name] = rows.cpu().contiguous()
+            if pre_gate is not None:
+                tensors[name + ".pre_gate"] = pre_gate.cpu().contiguous()
+            if ids is not None:
+                # Routes are replicated across TP ranks; never concatenate top-k slots.
+                tensors[name + ".topk_ids"] = ids
+                tensors[name + ".topk_weights"] = weights
     if tp.rank_in_group == 0:
         if samples_output is not None:
             from safetensors.torch import save_file

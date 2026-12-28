@@ -9,7 +9,7 @@ from collections import Counter
 from evaluation.data_utils import digest
 from evaluation.vllm_options import determinism
 
-from .emulation import expert_scales
+from .emulation import MXFP4_A8, expert_scales
 
 UNQUANTIZED = {"BF16", "FP16", "FP32"}
 PROJECTION_PROBES = {"routed_expert_mxfp8", "moe_ablate_proj", "moe_mxfp4_proj"}
@@ -25,6 +25,29 @@ def _backend(method):
         if value is not None:
             return str(getattr(value, "name", value)).upper()
     return ""
+
+
+def _mx_linear_precision(kernel, bits):
+    """Use the selected kernel's activation key, including device-dependent fallback."""
+    resolve = getattr(kernel, "executed_activation_key", None)
+    config = getattr(kernel, "config", None)
+    if not callable(resolve) or not hasattr(config, "activation_quant_key"):
+        return "unknown", "unknown"
+    key = resolve(config.activation_quant_key)
+    if key is None:
+        return f"W{bits}A16", "none"
+    if not key.scale.static and key.scale2 is None:
+        shape, dtype = key.scale.group_shape, str(key.scale.dtype)
+        if shape == (1, 32) and dtype == "torch.uint8" and str(key.dtype) == "torch.uint8":
+            return f"W{bits}A4", "block"
+        if str(key.dtype).startswith("torch.float8_e4m3"):
+            scale = {
+                ((1, 32), "torch.uint8"): "block",
+                ((1, 32), "torch.float32"): "block_fp32",
+                ((1, -1), "torch.float32"): "per_token_fp8",
+            }.get((shape, dtype), "unknown")
+            return f"W{bits}A8", scale
+    return "unknown", "unknown"
 
 
 def describe(layer, *, linear_qdq=False):
@@ -90,14 +113,21 @@ def describe(layer, *, linear_qdq=False):
             scale = "per_token" if getattr(scheme, "per_token_activation", False) else "static"
         else:
             precision = "unknown"
+    elif not moe and ("mxfp4" in desc or "mxfp8" in desc):
+        bits = 4 if "mxfp4" in desc else 8
+        fmt = f"MXFP{bits}"
+        if linear_qdq and (bits == 8 or impl == MXFP4_A8):
+            precision, scale = f"W{bits}A8", "block"
+        else:
+            precision, scale = _mx_linear_precision(kernel, bits)
     elif "mxfp8" in desc:
         fmt = "MXFP8"
         weight_only = "emulation" in desc or "marlin" in desc or "w8a16" in desc
-        if moe and hasattr(kernel, "autoquant_scale"):
+        if hasattr(kernel, "autoquant_scale"):
             if not getattr(kernel, "autoquant_ran", False):
                 raise ValueError("MXFP8 expert emulation did not execute both GEMMs")
             weight_only = kernel.autoquant_scale == "none"
-        precision = "W8A16" if weight_only and not linear_qdq else "W8A8"
+        precision = "W8A16" if weight_only else "W8A8"
         scale = "block" if precision == "W8A8" else "none"
     elif "w4a8fp8" in desc:
         fmt, precision, scale = "INT4", "W4A8", "per_token_fp8"
@@ -287,6 +317,10 @@ def _contrast_axis(results):
     return axes.pop()
 
 
+def _mx_linear_input(row):
+    return row["kind"] == "linear" and (row["format"] == "MXFP8" or row["method"] == MXFP4_A8)
+
+
 def _ablation_signature(worker, axis):
     """Only the selected emulated rounding operation may change."""
     physical = Counter()
@@ -301,12 +335,7 @@ def _ablation_signature(worker, axis):
             scale = None
             if axis == "moe_weight_only":
                 precision = None
-        elif (
-            axis == "linear_act"
-            and row["kind"] == "linear"
-            and row["format"] == "MXFP8"
-            and "emulation" in kernel.lower()
-        ):
+        elif axis == "linear_act" and _mx_linear_input(row) and "emulation" in kernel.lower():
             precision = scale = None
         key = row["kind"], row["format"], row["method"], row["backend"], kernel, precision, scale
         physical[key] += row["count"]
@@ -334,13 +363,14 @@ def _check_rounding(item, worker, axis):
     kernels = item.get("kernels") or {}
     if axis == "linear_act":
         enabled = kernels.get("mxfp8_linear_qdq", False)
-        expected = ("W8A8", "block") if enabled else ("W8A16", "none")
-        linears = [
-            row for row in worker["layers"] if row["kind"] == "linear" and row["format"] == "MXFP8"
-        ]
+        precision = (
+            {"MXFP4": "W4A8", "MXFP8": "W8A8"} if enabled else {"MXFP4": "W4A16", "MXFP8": "W8A16"}
+        )
+        linears = [row for row in worker["layers"] if _mx_linear_input(row)]
         if not linears or any(
             "emulation" not in row["kernel"].lower()
-            or (row["precision"], row["activation_scale"]) != expected
+            or row["precision"] != precision.get(row["format"])
+            or row["activation_scale"] != ("block" if enabled else "none")
             for row in linears
         ):
             raise ValueError("Linear ablation did not execute the requested rounding")

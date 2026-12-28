@@ -126,9 +126,7 @@ class EntryPointTests(unittest.TestCase):
 
     def test_cli_help_works_outside_the_checkout(self):
         tools = ["check_runtime", "expctl", "track"]
-        tools.extend(
-            f"quant/{name}" for name in ("calib_data", "genconfig", "prepare", "run_ptq", "splice")
-        )
+        tools.extend(f"quant/{name}" for name in ("genconfig", "prepare", "run_ptq", "splice"))
         tools.extend(f"judger/{name}" for name in ("build_val_set", "kl_score", "report"))
         for name in tools:
             script = f"tools/autoquant/{name}.py"

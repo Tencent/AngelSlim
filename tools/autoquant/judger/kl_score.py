@@ -22,6 +22,7 @@ from evaluation import vllm_options  # noqa: E402
 from evaluation.data_utils import (  # noqa: E402
     atomic_output,
     digest,
+    linear_transforms,
     model_id,
     read_json,
     write_json,
@@ -40,7 +41,7 @@ from tools.autoquant.judger.emulation.ablation import (  # noqa: E402
 SCORE_VERSION = 2
 
 
-def check_completed(path, expected, samples):
+def check_completed(path, expected, samples, online=None):
     """A queue restart can skip a verified measurement, never just an existing file."""
     result = read_json(path)
     if not isinstance(result, dict) or not isinstance(result.get("samples"), list):
@@ -52,6 +53,10 @@ def check_completed(path, expected, samples):
     execution.validate(actual)
     if len(actual["workers"]) != expected["protocol"]["options"]["tensor_parallel_size"]:
         raise ValueError(f"{path}: incomplete worker evidence")
+    if online and any(
+        worker.get("linear_transforms") != len(online["targets"]) for worker in actual["workers"]
+    ):
+        raise ValueError(f"{path}: incomplete online transform evidence")
     if execution.is_diagnostic(result) != expected["diagnostic_only"]:
         raise ValueError(f"{path}: unexpected diagnostic mode")
     if expected["diagnostic_only"]:
@@ -106,6 +111,7 @@ def run(args):
     config = read_json(model / "config.json")
     text = config.get("text_config") or config
     quant = config.get("quantization_config") or text.get("quantization_config")
+    online = linear_transforms(config)
     probe = {}
     if args.routed_expert_mxfp8:
         probe["routed_expert_mxfp8"] = args.routed_expert_mxfp8
@@ -128,7 +134,7 @@ def run(args):
         ablation["moe_weight_only"] = args.moe_weight_only
     if args.linear_act_probe:
         ablation["linear_act"] = True
-    if (args.mode == "ref" or args.bf16) and quant:
+    if (args.mode == "ref" or args.bf16) and (quant or online):
         raise ValueError("the reference must be an unquantized BF16 checkpoint")
     vocab = text.get("vocab_size") or config.get("vocab_size")
     if type(vocab) is not int or not 2 <= args.k <= vocab:
@@ -224,7 +230,7 @@ def run(args):
                 actual=meta.get("execution"),
             )
             if args.skip_done and target.is_file():
-                check_completed(target, identity_fields, samples)
+                check_completed(target, identity_fields, samples, online)
                 print(f"Reusing verified score: {target}")
                 return target
             if probe and not quant:

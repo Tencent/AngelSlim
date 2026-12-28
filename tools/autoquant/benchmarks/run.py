@@ -66,7 +66,12 @@ def evaluate(args):
             or args.no_async_scheduling
         ):
             raise ValueError("TP and kernel overrides require --backend vllm")
-        options = {"dtype": "bfloat16", "trust_remote_code": args.trust_remote_code}
+        # Recent Transformers releases otherwise fetch optional Hub kernels for local models.
+        options = {
+            "dtype": "bfloat16",
+            "trust_remote_code": args.trust_remote_code,
+            "use_kernels": False,
+        }
         if args.max_model_len:
             options["max_length"] = args.max_model_len
         runtime = {"transformers": version("transformers"), "torch": version("torch")}

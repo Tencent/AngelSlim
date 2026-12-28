@@ -11,7 +11,7 @@ from collections import defaultdict
 
 import torch
 
-__all__ = ["engine_kwargs", "patch_image_embeds", "precompute"]
+__all__ = ["engine_kwargs", "load_image_processor", "patch_image_embeds", "precompute"]
 
 _patched = False
 _f = None  # safetensors handle (opened lazily)
@@ -44,9 +44,12 @@ class _TowerCall:
 def _hy_v4_vision():
     """Vision module of the ``vllm.models.hy_v4`` build, or None on the older layout."""
     try:
-        from vllm.models.hy_v4.nvidia import vision
+        from vllm.models.hy_v4.common import vision
     except ImportError:
-        return None
+        try:
+            from vllm.models.hy_v4.nvidia import vision
+        except ImportError:
+            return None
     return vision
 
 
@@ -280,11 +283,22 @@ def build_vision_tower(model_path, device, hf_overrides=None):
     return visual
 
 
+def load_image_processor(model_path, **kwargs):
+    """Use the same image grid for calibration preflight and embedding lookup."""
+    if _hy_v4_vision() is not None:
+        from vllm.transformers_utils.processors.hy_v4 import (
+            HYV4VLProcessor as Processor,
+        )
+    else:
+        from transformers import AutoProcessor as Processor
+
+    return Processor.from_pretrained(model_path, **kwargs).image_processor
+
+
 def precompute(model_path, data_path, out_dir, image_dir=None, device="cuda:0", hf_overrides=None):
     """Run the tower one image at a time and write ``image_embeds.safetensors`` + manifest."""
     from PIL import Image
     from safetensors.torch import save_file
-    from transformers import AutoProcessor
 
     image_dir = image_dir or os.path.join(os.path.dirname(os.path.abspath(data_path)), "images")
     names = collect_image_names(data_path)
@@ -298,22 +312,16 @@ def precompute(model_path, data_path, out_dir, image_dir=None, device="cuda:0", 
             from .llm import hf_config
 
             processor_kwargs["config"] = hf_config(model_path, hf_overrides)
-        if _hy_v4_vision() is not None:
-            # The processor the engine builds; transformers has no HYV4VL mapping on this build.
-            from vllm.transformers_utils.processors.hy_v4 import HYV4VLProcessor
-
-            proc = HYV4VLProcessor.from_pretrained(model_path, **processor_kwargs)
-        else:
-            proc = AutoProcessor.from_pretrained(
-                model_path, trust_remote_code=True, use_fast=True, **processor_kwargs
-            )
+        processor = load_image_processor(
+            model_path, trust_remote_code=True, use_fast=True, **processor_kwargs
+        )
     tensors, manifest, n_fail = {}, {}, 0
     for i, name in enumerate(names, 1):
         try:
             # Must open images exactly like llm.build_prompts, or every hash misses.
             with Image.open(os.path.join(image_dir, name)) as im:
                 rgb = im.convert("RGB")
-            out = proc.image_processor(images=[rgb], return_tensors="pt")
+            out = processor(images=[rgb], return_tensors="pt")
             pv, grid = out["pixel_values"], out["image_grid_thw"].tolist()
             with torch.no_grad():
                 emb = visual(pv.to(torch.bfloat16).to(device), grid_thw=grid)

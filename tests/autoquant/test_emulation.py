@@ -98,6 +98,26 @@ class ActivationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "divisible"):
             mxfp8_qdq(x[:-1])
 
+    @unittest.skipUnless(find_spec("vllm"), "requires vLLM MXFP8 experts")
+    def test_mxfp8_compensates_down_input_before_rounding(self):
+        import torch
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        from tools.autoquant.judger.emulation.mxfp8 import expert_method_cls
+
+        moe = SimpleNamespace(swiglu_limit=7.0)
+        cls = expert_method_cls()(moe, weight_only=False).experts_cls
+        experts = cls.__new__(cls)
+        experts.moe_config = moe
+        x = torch.linspace(-3, 5, 64).view(1, -1)
+        activation = emulation.clamped_swiglu(x, moe.swiglu_limit)
+        output = torch.empty_like(activation)
+        experts.activation(MoEActivation.SILU, output, x)
+        torch.testing.assert_close(output, mxfp8_qdq(activation))
+        experts._angelslim_down_input = lambda y: y.mul_(3)
+        experts.activation(MoEActivation.SILU, output, x)
+        torch.testing.assert_close(output, mxfp8_qdq(activation * 3))
+
     def test_linear_hooks_count_only_executed_emulation_kernels(self):
         import torch
 
@@ -121,6 +141,44 @@ class ActivationTest(unittest.TestCase):
         model[0](x)
         profile = worker.evaluation_kernel_profile()
         self.assertEqual(profile["layers"][0]["precision"], "W8A8")
+
+    def test_mxfp4_rounds_only_mxfp8_inputs_and_rejects_double_rounding(self):
+        import torch
+
+        model = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+        for layer, method in zip(
+            model, ("CompressedTensorsW4A4Mxfp4", "CompressedTensorsW4A8Mxfp4")
+        ):
+            layer.scheme = type(method, (), {})()
+            kernel = layer.scheme.kernel = type("EmulationMxfp4LinearKernel", (), {})()
+            kernel.config = SimpleNamespace(activation_quant_key=None)
+            kernel.executed_activation_key = lambda requested: requested
+        worker = emulation.LinearQDQWorker()
+        worker.get_model = lambda: model
+        control = worker.evaluation_kernel_profile()
+        module = "vllm.model_executor.kernels.linear.mxfp8.emulation"
+        with patch.dict(sys.modules, {module: SimpleNamespace(EmulationMxfp8LinearKernel=type)}):
+            self.assertEqual(worker.autoquant_install_linear_qdq(), 1)
+            kernel.config.activation_quant_key = object()
+            with self.assertRaisesRegex(ValueError, "weight-only"):
+                emulation.mxfp8.install_linear_hooks(model, set())
+            kernel.config.activation_quant_key = None
+        x = torch.linspace(0, 1, 32)
+        torch.testing.assert_close(model[0](x), x)
+        torch.testing.assert_close(model[1](x), mxfp8_qdq(x))
+        treated = worker.evaluation_kernel_profile()
+        self.assertEqual([r["precision"] for r in treated["layers"]], ["W4A16", "W4A8"])
+        results = [
+            {
+                "kernels": {"mxfp8_linear_qdq": active},
+                "execution": {"engine": "vllm", "workers": [profile]},
+            }
+            for active, profile in ((False, control), (True, treated))
+        ]
+        self.assertEqual(execution.check_candidates(results, ablation=True), "linear_act")
+        treated["layers"][1]["activation_scale"] = "block_fp32"
+        with self.assertRaisesRegex(ValueError, "requested rounding"):
+            execution.check_candidates(results, ablation=True)
 
     @staticmethod
     def routed_linear():

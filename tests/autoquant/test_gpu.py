@@ -356,6 +356,8 @@ class GPUIntegration(unittest.TestCase):
             expected = (codes * scale).reshape_as(source).bfloat16()
             torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
+    # Projection ablations need the unshuffled Triton layout on every BF16 pass.
+    @patch.dict(os.environ, VLLM_BATCH_INVARIANT="1")
     def test_local_mixed_moe(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp) / "demo"

@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -20,7 +21,7 @@ from angelslim.compressor.quant.vllm_calib import hessian_collect, llm
 from tools.autoquant.check_runtime import inspect_config
 from tools.autoquant.judger import engine
 from tools.autoquant.judger.emulation import LinearQDQWorker
-from tools.autoquant.quant import calib_data, genconfig, prepare, run_ptq
+from tools.autoquant.quant import genconfig, prepare, run_ptq
 from tools.autoquant.quant.adapters import hy4
 
 
@@ -41,6 +42,87 @@ class CalibrationTest(unittest.TestCase):
         self.root = Path(temp.name)
         self.src = self.root / "raw.jsonl"
         self.out = self.root / "prepared.jsonl"
+
+    def test_text_collectors_preserve_valid_tokens_even_when_pad_is_eos(self):
+        import torch
+
+        args = SimpleNamespace(
+            dataset="TextDataset", ptq_data_path=str(self.src), max_length=4, num_samples=0
+        )
+        tokenizer = SimpleNamespace(pad_token_id=7, eos_token_id=7)
+        rows = [
+            {"input_ids": torch.tensor([ids]), "attention_mask": torch.tensor([mask])}
+            for ids, mask in (
+                ([7, 7, 5, 7], [0, 0, 1, 1]),
+                ([6, 7, 7, 7], [1, 1, 0, 0]),
+            )
+        ]
+        expected = [{"prompt_token_ids": [5, 7]}, {"prompt_token_ids": [6, 7]}]
+        with patch(
+            "angelslim.data.dataloader.DataLoaderFactory.create_data_loader", return_value=rows
+        ):
+            self.assertEqual(llm.text_prompts(args, tokenizer), expected)
+            self.assertEqual(hessian_collect.build_inputs(args, tokenizer, None), (expected, 0))
+            rows[1]["attention_mask"].zero_()
+            with self.assertRaisesRegex(ValueError, "empty calibration prompt at sample 1"):
+                llm.text_prompts(args, tokenizer)
+
+    def test_mxfp4_activation_scheme(self):
+        from angelslim.compressor.quant.ckpt_convert.convert import build_groups
+
+        def scheme(**options):
+            spec = dict(format="mxfp4", targets=["q_proj"], **options)
+            return build_groups({"attention": spec})[0].fmt.cs_scheme()
+
+        base = scheme()
+        self.assertEqual(base, scheme(act="none"))
+        self.assertIsNone(base["input_activations"])
+        dynamic = scheme(act="mxfp8")
+        self.assertEqual(dynamic["weights"], base["weights"])
+        self.assertEqual(
+            dynamic["input_activations"],
+            {**base["weights"], "dynamic": True, "num_bits": 8},
+        )
+        with self.assertRaisesRegex(ValueError, "mxfp4 act"):
+            scheme(act="fp8")
+
+    def test_direct_mixed_calibration_includes_rtn_expert_stats(self):
+        from angelslim.compressor.quant import ckpt_convert
+
+        groups = {
+            "attn": dict(format="fp8_block", targets=["q_proj"], algorithm="gptq"),
+            "experts": dict(format="nvfp4", targets=["mlp.experts"], algorithm="rtn"),
+        }
+        spec = ckpt_convert.ConvertSpec(str(self.root), "out", groups)
+        (self.root / "config.json").write_text("{}")
+        keys = ["self_attn.q_proj", "self_attn.o_proj", "mlp.experts.0.up_proj"]
+        index = {f"model.layers.0.{k}.weight": "a.safetensors" for k in keys}
+        (self.root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+        config = SimpleNamespace(
+            global_config=SimpleNamespace(save_path=str(self.root)),
+            model_config=SimpleNamespace(model_path=spec.model_path),
+            dataset_config=SimpleNamespace(data_path="data.jsonl"),
+            compression_config=SimpleNamespace(
+                calibrate=SimpleNamespace(
+                    backend="vllm", args={}, stats_dir=None, hessian_dir=None
+                ),
+                quantization=SimpleNamespace(
+                    name="mixed", config_groups=groups, algorithm="rtn", gptq={}
+                ),
+            ),
+        )
+        with (
+            patch.object(ckpt_convert, "spec_from_config", return_value=spec),
+            patch.object(ckpt_convert.subprocess, "run", side_effect=RuntimeError("stop")) as run,
+            self.assertRaisesRegex(RuntimeError, "stop"),
+        ):
+            ckpt_convert.run_calibration(config, "recipe.yaml", fit_plan=False)
+        cmd = run.call_args.args[0]
+        self.assertIn("--moe-stats-out", cmd)
+        modules = re.compile(cmd[cmd.index("--modules") + 1])
+        self.assertRegex("model.layers.0.self_attn.qkv_proj", modules)
+        self.assertRegex("model.layers.0.mlp.experts.gate_up_proj", modules)
+        self.assertNotRegex("model.layers.0.self_attn.o_proj", modules)
 
     def render(self, rows, *options, hf=True, tokenizer=None):
         self.src.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
@@ -132,7 +214,7 @@ class CalibrationTest(unittest.TestCase):
             "  - {src: prepared.jsonl, n: 1, where: {source: b}}\n"
             "  - {src: prepared.jsonl, n: 2, where: {source: a}}\n"
         )
-        mixed = list(calib_data.mix(spec, self.root / "mixed.jsonl"))
+        mixed = list(prepare.mix(spec, self.root / "mixed.jsonl"))
         self.assertEqual(sorted(r["source"] for r in mixed), ["a", "a", "b"])
 
         rows = [{"source": 0, "text": "left"}, {"text": "right"}]
@@ -231,10 +313,7 @@ class HY4TextTests(unittest.TestCase):
         path.write_text(yaml.safe_dump(cfg, sort_keys=False))
         before = path.read_bytes()
         (self.model / "test.safetensors").touch()
-        with (
-            patch.object(genconfig, "model_keys", return_value=index),
-            patch.object(calib_data, "load_tokenizer", return_value=ByteTokenizer()),
-        ):
+        with patch.object(genconfig, "model_keys", return_value=index):
             result = run_ptq.preflight(path, False)
         self.assertEqual(path.read_bytes(), before)
         return result
@@ -272,6 +351,51 @@ class HY4TextTests(unittest.TestCase):
         info = inspect_config(self.model, [hy4.ARCH], load, hy4_text_only=True)
         self.assertIn("changed during resolution", info["config_error"])
         self.assertNotIn("parsed_config", info)
+
+    def test_flash_uses_native_vl_resolution(self):
+        self.text.update(model_type="hy_v4_flash", architectures=["HYV4FlashForCausalLM"])
+        self.config.update(
+            model_type="hy_v4_flash", architectures=["HYV4FlashForConditionalGeneration"]
+        )
+        self.cfg.write_text(json.dumps(self.config))
+        parsed = SimpleNamespace(
+            architectures=["HYV4FlashVLForConditionalGeneration"],
+            model_type="hy_v4_flash_vl",
+            text_config=SimpleNamespace(**self.text),
+        )
+        load = Mock(return_value=parsed)
+        registry = SimpleNamespace(get_supported_archs=lambda: parsed.architectures)
+        with patch.dict(sys.modules, {"vllm": SimpleNamespace(ModelRegistry=registry)}):
+            engine.check_architecture(self.config)
+        for text_only in (False, True):
+            info = inspect_config(self.model, parsed.architectures, load, hy4_text_only=text_only)
+            self.assertEqual(info["architectures"], self.config["architectures"])
+            self.assertEqual(info["registered"], parsed.architectures)
+            self.assertEqual(info["resolved_model_type"], parsed.model_type)
+        cfg = {
+            "model": {"model_path": self.model},
+            "compression": {"quantization": {"config_groups": {}}},
+        }
+        args = hy4.HY4.calibration_args(cfg, {"language_model_only": True})
+        self.assertEqual(args, info["hy4_text_options"])
+        self.assertEqual(args["hf_overrides"], {"model_type": "hy_v4_flash_vl"})
+        key = "model.dfly_layers.logit_correction.down_proj.weight"
+        (self.model / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {key: "draft.safetensors"}})
+        )
+        for release in ("0.35.0", "0.36.0"):
+            info = inspect_config(self.model, parsed.architectures, load, vllm_version=release)
+            self.assertIn("logit_correction", info["config_error"])
+        info = inspect_config(
+            self.model, parsed.architectures, load, vllm_version="0.36.0rc1.dev763"
+        )
+        self.assertNotIn("config_error", info)
+        parsed.architectures = [hy4.ARCH]
+        info = inspect_config(self.model, [hy4.ARCH], load, hy4_text_only=True)
+        self.assertIn("changed during resolution", info["config_error"])
+        self.text["model_type"] = "hy_v4"
+        with self.assertRaises(ValueError):
+            hy4.text_options(self.model, config=self.config)
 
     def test_rejects_wrong_architecture_inconsistent_pair_and_bad_shapes(self):
         for changes in (
@@ -366,6 +490,12 @@ class HY4TextTests(unittest.TestCase):
         worker.vllm_config = SimpleNamespace(attention_config=attention)
         profile = worker.autoquant_hy4_text_profile()
         self.assertEqual((profile["sink_layers"], profile["moe_layers"]), (2, 1))
+        flash = type(hy4.FLASH_ARCH, (), {})()
+        flash.config, flash.named_modules = model.config, model.named_modules
+        with patch.object(flash.config.text_config, "model_type", "hy_v4_flash"):
+            self.assertEqual(hy4.verify_text_model(flash), profile)
+            with self.assertRaises(ValueError):
+                hy4.verify_text_model(model)
         with patch.object(model.config.text_config, "mlp_layer_types", None):
             self.assertEqual(worker.autoquant_hy4_text_profile()["moe_layers"], 1)
         for obj, key, value in (
@@ -423,6 +553,18 @@ class HY4TextTests(unittest.TestCase):
             with patch.object(args, key, value), self.assertRaises(ValueError):
                 llm.collector_options(args)
 
+    def test_image_preflight_checks_local_images(self):
+        data = self.root / "input.jsonl"
+        data.write_text('{"applied_message":"image","images":["a.png"]}\n')
+        (self.root / "images").mkdir()
+        Image.new("RGB", (64, 96)).save(self.root / "images/a.png")
+        cfg = {"dataset": {"data_path": str(data)}, "compression": {}}
+        result = run_ptq.check_config(cfg, require_images=True, requirements=("vllm", True, False))
+        self.assertEqual((result["rows"], result["image_rows"], result["images"]), (1, 1, 1))
+        (self.root / "images/a.png").unlink()
+        with self.assertRaises(FileNotFoundError):
+            run_ptq.check_config(cfg, require_images=True, requirements=("vllm", True, False))
+
     def test_collectors_reject_images_before_building_text_prompts(self):
         data = self.root / "input.jsonl"
         data.write_text('{"text":"hello","images":["image.png"]}\n', encoding="utf-8")
@@ -472,7 +614,7 @@ class HY4TextTests(unittest.TestCase):
         self.assertEqual(set(hits), {"linear_mxfp8", "moe_fp8"})
         self.assertEqual((routed, fallback), ({1}, set()))
         with self.assertRaisesRegex(ValueError, "require-images"):
-            calib_data.check_config(cfg, require_images=True, requirements=("vllm", True, False))
+            run_ptq.check_config(cfg, require_images=True, requirements=("vllm", True, False))
         with patch.dict(args, enable_mtp=True), self.assertRaisesRegex(ValueError, "without MTP"):
             genconfig.verify(cfg, self.index)
         with (

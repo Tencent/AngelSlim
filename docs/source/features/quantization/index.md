@@ -18,4 +18,5 @@ focus_fp4
 smooth
 kvcache
 daq
+angelautoq
 :::

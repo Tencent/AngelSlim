@@ -27,6 +27,8 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from ...transform.linear_transforms import ONLINE
+from ...transform.rotation.r1_rot import make_r1
 from ..modules.gptq.hessian_store import HessianStore
 from .formats import FORMATS
 
@@ -51,6 +53,7 @@ __all__ = [
 _GROUP_KEYS = {"format", "targets", "algorithm", "alpha_list", "gptq", "block_size",
                "group_size", "scale_fmt", "act"}  # fmt: skip
 _GPTQ_KEYS = {"damp", "batch_rows", "mode"}
+_LOCAL_TRANSFORMS = ("smooth", "awq", *ONLINE)
 # mode: per_column (strict GPTQ) or static_groups (one cast per group, between-group updates)
 GPTQ_DEFAULTS = {"damp": 0.05, "batch_rows": 131072, "mode": "per_column"}
 
@@ -71,7 +74,15 @@ class QuantGroup:
     algorithm: str = "rtn"
     alphas: Optional[List[float]] = None
     gptq: dict = field(default_factory=lambda: dict(GPTQ_DEFAULTS))
-    smooth: bool = False
+    transform: Optional[str] = None
+
+    @property
+    def smooth(self):
+        return self.transform == "smooth"
+
+    @property
+    def needs_plan(self):
+        return self.transform in _LOCAL_TRANSFORMS
 
     def __post_init__(self):
         self._match = [compile_pattern(t) for t in self.targets]
@@ -112,17 +123,28 @@ def build_groups(config_groups, algorithm="rtn", gptq=None, legacy=False):
             raise ValueError(f"config_groups.{name}: targets must be a non-empty list of strings")
         steps = spec.get("algorithm", algorithm)
         steps = [steps] if isinstance(steps, str) else steps
-        if steps not in (["rtn"], ["gptq"], ["smooth", "rtn"], ["smooth", "gptq"]):
-            raise ValueError(f"config_groups.{name}: expected rtn/gptq or [smooth, rtn/gptq]")
-        algo, smooth = steps[-1], steps[0] == "smooth"
-        if smooth and (
-            fmt_name != "fp8_block"
-            or legacy
-            or spec.get("block_size", [128, 128]) != [128, 128]
-            or spec.get("scale_fmt", "float") != "float"
-            or spec.get("alpha_list")
+        if (
+            not isinstance(steps, list)
+            or len(steps) not in (1, 2)
+            or steps[-1] not in ("rtn", "gptq")
+            or (len(steps) == 2 and steps[0] not in (*_LOCAL_TRANSFORMS, "r1_rot"))
         ):
-            raise ValueError("Offline Smooth currently requires FP8 block128 with float scales")
+            raise ValueError(f"config_groups.{name}: expected an optional transform then rtn/gptq")
+        transform = steps[0] if len(steps) == 2 else None
+        if transform and legacy:
+            raise ValueError(f"{name}: {transform} requires a non-legacy export")
+        if transform in ("smooth", "awq"):
+            if fmt_name != "fp8_block" or spec.get("alpha_list"):
+                raise ValueError(f"{transform.capitalize()} requires fp8_block without alpha_list")
+        if transform in ONLINE:
+            if fmt_name not in ("fp8_block", "mxfp8", "int4_group"):
+                raise ValueError(f"{name}: {transform} does not support {fmt_name}")
+            if fmt_name == "int4_group":
+                size = spec.get("group_size", 128)
+                if spec.get("act") != "fp8" or type(size) is not int or size <= 0:
+                    raise ValueError(f"{name}: expected act=fp8 and a positive INT4 group_size")
+            elif "act" in spec:
+                raise ValueError(f"{name}: act applies only to int4_group")
         group_gptq = spec.get("gptq") or {}
         for src in (defaults, group_gptq):
             if set(src) - _GPTQ_KEYS:
@@ -135,6 +157,10 @@ def build_groups(config_groups, algorithm="rtn", gptq=None, legacy=False):
             fmt = FORMATS[fmt_name](
                 tuple(spec.get("block_size", (128, 128))), spec.get("scale_fmt", "float"), legacy
             )
+            if transform in _LOCAL_TRANSFORMS and (
+                fmt.block_size != (128, 128) or fmt.scale_fmt != "float"
+            ):
+                raise ValueError(f"{name}: {transform} requires FP8 block128 with float scales")
         else:
             kwargs = {k: spec[k] for k in ("group_size", "act") if k in spec}
             fmt = FORMATS[fmt_name](**kwargs)
@@ -143,12 +169,16 @@ def build_groups(config_groups, algorithm="rtn", gptq=None, legacy=False):
                 name=name,
                 fmt=fmt,
                 targets=list(targets),
-                algorithm=algo,
+                algorithm=steps[-1],
                 alphas=[float(a) for a in spec.get("alpha_list") or []] or None,
                 gptq={**defaults, **group_gptq},
-                smooth=smooth,
+                transform=transform,
             )
         )
+    if any(g.transform == "r1_rot" for g in groups) and any(
+        g.needs_plan or g.fmt.needs_act_stats for g in groups
+    ):
+        raise ValueError("r1_rot cannot share a run with local transforms or static input scales")
     return groups
 
 
@@ -183,6 +213,7 @@ class Unit:
     stats_key: str  # input module name for the activation stats lookup
     siblings: List[str] = field(default_factory=list)  # keys sharing the global scale
     expert: Optional[int] = None  # set when restacked into a batched expert tensor
+    source_key: Optional[str] = None  # original key before splitting a batched projection
 
 
 class Layout:
@@ -235,7 +266,11 @@ class Layout:
                 hkey = self.runtime_name(f"{prefix}{e}.{stage}")
                 for leaf, w in parts:
                     base = f"{prefix}{e}.{leaf}"
-                    units.append(Unit(base, base + ".weight", w[e], hkey, (module, e), module))
+                    units.append(
+                        Unit(
+                            base, base + ".weight", w[e], hkey, (module, e), module, source_key=key
+                        )
+                    )
             return units
         hkey = self.runtime_name(module) if tensor.dim() == 2 else None
         parent, _, leaf = module.rpartition(".")
@@ -392,14 +427,18 @@ class Converter:
         self.mtp_keys = set()
         if spec.mtp_file:
             self.mtp_keys = set(self._open(spec.mtp_file).keys())
+        self.r1 = make_r1(spec, self.groups)
+        self.r1_blocks = {}
         self.smooth_ops, self.smooth_scales = {}, {}
-        if any(g.smooth for g in self.groups) and not spec.smooth_plan:
-            raise ValueError("algorithm includes smooth but smooth_plan is missing; run calib")
+        self.clipping = {}
+        needs_plan = any(g.needs_plan for g in self.groups)
+        if needs_plan and not spec.smooth_plan:
+            raise ValueError("missing transform plan; run calibration first")
         if spec.smooth_plan:
             from ...transform.smooth.core.stats_search import load_smooth_plan
 
             selection = None
-            if any(g.smooth for g in self.groups):
+            if needs_plan:
                 selection = dict(
                     modules=spec.smooth_modules,
                     config_groups=spec.config_groups,
@@ -412,6 +451,12 @@ class Converter:
             )
             if os.path.realpath(manifest["model_path"]) != os.path.realpath(spec.model_path):
                 raise ValueError("Smooth plan belongs to a different BF16 checkpoint")
+            self.clipping = {
+                key: group["clipping"]
+                for group in manifest["groups"]
+                if "clipping" in group
+                for key in group["targets"]
+            }
 
     def _open(self, path):
         if path not in self._files:
@@ -443,10 +488,19 @@ class Converter:
         scale_key = key + "_scale_inv"
         if tensor.dtype == torch.float8_e4m3fn and self.layout.fp8_block and self._has(scale_key):
             tensor = dequant_fp8_block(tensor, self._raw(scale_key), self.layout.fp8_block)
+        if self.r1 is not None:
+            tensor = self.r1.apply(key, tensor, self.device)
         if key in self.smooth_ops:
             from ...transform.smooth.core.tensor_math import apply_smooth_operations
 
-            tensor = apply_smooth_operations(key, tensor, self.smooth_ops, self.smooth_scales)
+            tensor = apply_smooth_operations(
+                key,
+                tensor,
+                self.smooth_ops,
+                self.smooth_scales,
+                device=self.device,
+                clipping=self.clipping.get(key),
+            )
         return tensor
 
     def convert_shard(self, file_name):
@@ -458,7 +512,7 @@ class Converter:
         else:
             keys = [k for k, f in self.index.items() if f == file_name]
         for key in keys:
-            if self._is_fp8_scale(key):
+            if self._is_fp8_scale(key) or (self.spec.disable_mtp and key.startswith(MTP_PREFIX)):
                 continue
             tensor = self.read(key)
             module = module_name(key)
@@ -481,18 +535,32 @@ class Converter:
         record["fallback"] = [[*k, v] for k, v in record["fallback"].items()]
         return record
 
+    def _input_basis(self, key):
+        if self.r1 is not None:
+            from ...transform.rotation.r1_rot import hadamard_blocks
+
+            transform = self.r1.input_transform(key)
+            if transform is None:
+                return {}
+            norm, size = transform
+            width = norm.numel()
+            if width not in self.r1_blocks:
+                self.r1_blocks[width] = hadamard_blocks(width, size)
+            return dict(input_scale=norm, input_blocks=self.r1_blocks[width])
+        options = {}
+        for op in self.smooth_ops.get(key, ()):
+            if op["axis"] == 1:
+                field = "input_blocks" if op["op"] == "inverse_transpose" else "input_scale"
+                options[field] = self.smooth_scales[op["scale"]]
+        return options
+
     def _hinv(self, group, unit, record):
         """Unit's GPTQ factor and Hessian entry, or (None, None) after counting the fallback."""
         reason = "no_hessian"
         if self.hstore is not None and unit.hkey and unit.weight.dim() == 2:
             entry = self.hstore.entry(unit.hkey)
             if entry is not None:
-                scales = [
-                    self.smooth_scales[op["scale"]]
-                    for op in self.smooth_ops.get(unit.wkey, [])
-                    if op["op"] == "mul" and op["axis"] == 1
-                ]
-                options = {"input_scale": math.prod(scales)} if scales else {}
+                options = self._input_basis(unit.source_key or unit.wkey)
                 hinv = self.hstore.get_hinv(unit.hkey, self.device, group.gptq["damp"], **options)
                 k = unit.weight.shape[-1]
                 if hinv is None:
@@ -501,6 +569,8 @@ class Converter:
                     reason = "shape"
                 else:
                     return hinv, entry
+        if group.transform not in (None, "smooth") or self.r1 is not None:
+            raise ValueError(f"{unit.base}: transformed GPTQ needs a valid Hessian ({reason})")
         record["fallback"][(group.name, template(unit.base), reason)] += 1
         return None, None
 

@@ -3,6 +3,7 @@
 
 """CPU-only scoring regressions. No weights, network, torch or vLLM required."""
 
+import argparse
 import contextlib
 import io
 import json
@@ -18,7 +19,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from evaluation import vllm_options
+from evaluation import generate_answers, local_lmeval, vllm_options
 from evaluation.data_utils import model_id, read_json, write_json
 from tools.autoquant.check_runtime import inspect_config
 from tools.autoquant.expctl import variant_name
@@ -31,6 +32,7 @@ from tools.autoquant.judger import (
     metrics,
     report,
 )
+from tools.autoquant.quant import splice
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -127,6 +129,33 @@ class Metrics(unittest.TestCase):
         self.assertEqual(execution.describe(layer)[5:], ("W4A16", "none"))
         scheme.kernel.config.act_type = "torch.int8"
         self.assertEqual(execution.describe(layer)[5:], ("W4A8", "per_token_int8"))
+
+    def test_mx_linear_reports_kernel_fallback_and_observed_qdq(self):
+        scheme = type("CompressedTensorsW8A8Mxfp8", (), {})()
+        layer = SimpleNamespace(scheme=scheme)
+        kernel = scheme.kernel = type("HummingMxfp8LinearKernel", (), {})()
+        self.assertEqual(execution.describe(layer)[5], "unknown")
+        scale = SimpleNamespace(static=False, group_shape=(1, 32), dtype="torch.uint8")
+        key = SimpleNamespace(dtype="torch.float8_e4m3fn", scale=scale, scale2=None)
+        kernel.config = SimpleNamespace(activation_quant_key=key)
+        kernel.executed_activation_key = lambda requested: None
+        self.assertEqual(execution.describe(layer)[5:], ("W8A16", "none"))
+        self.assertEqual(execution.describe(layer, linear_qdq=True)[5:], ("W8A8", "block"))
+        kernel.executed_activation_key = lambda requested: requested
+        self.assertEqual(execution.describe(layer)[5:], ("W8A8", "block"))
+
+        layer.scheme = type("CompressedTensorsW4A8Mxfp4", (), {})()
+        layer.scheme.kernel = kernel = type("HummingMxFp4LinearKernel", (), {})()
+        kernel.config = SimpleNamespace(activation_quant_key=key)
+        kernel.executed_activation_key = lambda requested: requested
+        self.assertEqual(execution.describe(layer)[1], "MXFP4")
+        self.assertEqual(execution.describe(layer)[5:], ("W4A8", "block"))
+        scale.dtype = "torch.float32"
+        self.assertEqual(execution.describe(layer)[5:], ("W4A8", "block_fp32"))
+        scale.group_shape = (1, -1)
+        self.assertEqual(execution.describe(layer)[5:], ("W4A8", "per_token_fp8"))
+        scale.group_shape = (1, 64)
+        self.assertEqual(execution.describe(layer)[6], "unknown")
 
     def test_wna16_uses_loaded_scalar_type_or_rejects_missing_evidence(self):
         scheme = type("CompressedTensorsWNA16", (), {})()
@@ -395,6 +424,124 @@ class Sensitivity(unittest.TestCase):
             self.assertFalse((folder / "sens_variants.json").exists())
 
 
+class OnlineTransforms(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.model = Path(tmp.name)
+        self.spec = {
+            "file": "angelslim/linear_transforms.safetensors",
+            "model_name": "demo",
+            "targets": ["linear", "moe"],
+            "architectures": ["Original"],
+        }
+        self.config = self.model / "config.json"
+        write_json(
+            self.config, {"architectures": ["Wrapped"], "angelslim_linear_transforms": self.spec}
+        )
+        self.options = {
+            "tensor_parallel_size": 2,
+            "enforce_eager": True,
+            "hf_overrides": {"architectures": ["Original"]},
+        }
+
+    def test_sidecar_identity_and_unsafe_loaders(self):
+        with self.assertRaises(FileNotFoundError):
+            model_id(self.model)
+        sidecar = self.model / self.spec["file"]
+        sidecar.parent.mkdir()
+        sidecar.write_bytes(b"abc")
+        before = model_id(self.model)
+        sidecar.write_bytes(b"def")
+        self.assertNotEqual(model_id(self.model), before)
+        args = SimpleNamespace(model=self.model, num_fewshot=0, backend="hf")
+        with self.assertRaisesRegex(ValueError, "vLLM candidate"):
+            local_lmeval.task_protocol({}, args)
+        with patch.dict(sys.modules, transformers=SimpleNamespace(AutoTokenizer=None)):
+            with self.assertRaisesRegex(ValueError, "benchmark runner"):
+                generate_answers.generate(args)
+        for key in ("angelslim_linear_transforms", "angelslim_r1"):
+            write_json(self.config, {key: self.spec})
+            with self.assertRaisesRegex(ValueError, "cannot splice"):
+                splice.inspect_checkpoint(self.model)
+        for targets in ([], ["linear", "linear"]):
+            spec = dict(self.spec, targets=targets)
+            write_json(self.config, {"angelslim_linear_transforms": spec})
+            with self.assertRaisesRegex(ValueError, "targets"):
+                model_id(self.model)
+
+    def test_original_architecture_is_a_load_override_not_a_protocol_change(self):
+        parser = argparse.ArgumentParser()
+        engine.add_engine_args(parser)
+        args = parser.parse_args(["--hy4-text-only"])
+        args.model = self.model
+        layout = SimpleNamespace(describe=lambda name: (name, name))
+        modules = {
+            "angelslim.compressor.transform.smooth.struct": SimpleNamespace(
+                learned_layout=lambda _: layout
+            ),
+            "vllm.config": SimpleNamespace(KernelConfig=dict),
+        }
+        text = {"hf_overrides": {"model_type": "demo"}}
+        with patch.dict(sys.modules, modules), patch(
+            "tools.autoquant.quant.adapters.hy4.text_options", return_value=text
+        ) as adapter:
+            common = engine.engine_options(args)
+            self.assertEqual(common["hf_overrides"], {"model_type": "demo"})
+            self.assertEqual(adapter.call_args.kwargs["config"]["architectures"], ["Original"])
+            overrides = engine.kernel_options(args)
+            self.assertEqual(overrides["kernel_config"]["moe_backend"], "triton")
+            self.assertEqual(
+                overrides["hf_overrides"], {"model_type": "demo", "architectures": ["Original"]}
+            )
+            self.assertEqual(read_json(self.config)["architectures"], ["Wrapped"])
+            args.moe_backend = "emulation"
+            with self.assertRaisesRegex(ValueError, "modular Triton"):
+                engine.kernel_options(args)
+            group = {"format": "mxfp8-quantized", "targets": [".mlp.experts."]}
+            quant = {"quant_method": "compressed-tensors", "config_groups": {"experts": group}}
+            write_json(self.config, dict(read_json(self.config), quantization_config=quant))
+            options = engine.kernel_options(args)
+            self.assertTrue(options["worker_cls"].endswith(".EmulationWorker"))
+            self.assertEqual(options["additional_config"]["autoquant_experts"], {"MXFP8": "block"})
+            args.moe_weight_only = "all"
+            with self.assertRaisesRegex(ValueError, "modular Triton"):
+                engine.kernel_options(args)
+
+    def test_transform_coverage_and_rounding_order(self):
+        calls = []
+        worker = emulation.LinearQDQWorker()
+        worker.get_model = lambda: "model"
+        worker.vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=True))
+
+        def install(model, *, checkpoint, targets, model_name):
+            self.assertEqual((model, checkpoint, model_name), ("model", str(self.model), "demo"))
+            calls.append("transform")
+            return len(targets)
+
+        def rpc(name, args=()):
+            if name == "evaluation_kernel_profile":
+                return [observed()["workers"][0] for _ in range(2)]
+            if name == "autoquant_install_linear_qdq":
+                calls.append("round")
+                return [1, 1]
+            return [getattr(worker, name)(*args) for _ in range(2)]
+
+        module = "angelslim.compressor.transform.linear_transforms"
+        with patch.dict(sys.modules, {module: SimpleNamespace(install_online=install)}):
+            llm = SimpleNamespace(collective_rpc=rpc)
+            finish = engine.observe(llm, self.model, self.options, linear_qdq=True)
+            self.assertEqual(calls, ["transform", "transform", "round"])
+            self.assertEqual([w["linear_transforms"] for w in finish()["workers"]], [2, 2])
+            with self.assertRaisesRegex(ValueError, "eager"):
+                options = dict(self.options, enforce_eager=False)
+                engine.observe(llm, self.model, options, linear_qdq=False)
+        for counts in ([], [2], [1, 2], [2, 0]):
+            with patch.object(llm, "collective_rpc", return_value=counts):
+                with self.assertRaisesRegex(ValueError, "per TP rank"):
+                    engine.observe(llm, self.model, self.options, linear_qdq=False)
+
+
 class LocalFiles(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -501,6 +648,65 @@ class LocalFiles(unittest.TestCase):
             args.moe_backend = "emulation_pertoken"
             with self.assertRaisesRegex(ValueError, "routed experts"):
                 engine.kernel_options(args)
+
+    def test_mxfp4_emulation_overrides_only_packed_linear_inputs(self):
+        model = self.work / "mixed"
+        act = dict(
+            type="float", num_bits=8, dynamic=True, group_size=32, scale_dtype="torch.uint8"
+        )
+        groups = {
+            "weights": {"targets": ["a"], "input_activations": None},
+            "dynamic": {"targets": ["b"], "input_activations": act},
+            "experts": {"targets": [r"re:.*\.experts\..*"]},
+            "other": {"targets": ["c"], "format": "float-quantized"},
+        }
+        quant = {"format": "mxfp4-pack-quantized", "config_groups": groups}
+        args = SimpleNamespace(
+            model=model, moe_backend="auto", linear_backend="auto", mxfp8_linear_qdq=False
+        )
+        write_json(model / "config.json", {"quantization_config": quant})
+        self.assertNotIn("quantization_config", engine.kernel_options(args))
+        self.assertTrue(emulation.has_mxfp8_linear(model))
+        args.linear_backend = "emulation"
+        with patch.dict(sys.modules, {"vllm.config": SimpleNamespace(KernelConfig=dict)}):
+            for args.mxfp8_linear_qdq in (False, True):
+                options = engine.kernel_options(args)
+                self.assertEqual(
+                    options["quantization_config"]["targets"],
+                    {"a": {"activation": None}, "b": {"activation": None}},
+                )
+        act["scale_dtype"] = "torch.float32"
+        write_json(model / "config.json", {"quantization_config": quant})
+        with self.assertRaisesRegex(ValueError, "MXFP8 inputs"):
+            engine.kernel_options(args)
+
+    def test_block_fp8_experts_keep_native_backend_across_fallbacks(self):
+        model = self.work / "moe"
+        groups = {
+            "base": {
+                "format": "float-quantized",
+                "weights": {"strategy": "block", "num_bits": 8},
+                "targets": [r"re:.*\.mlp\.experts\..*"],
+            }
+        }
+        config = {"quant_method": "compressed-tensors", "config_groups": groups}
+        args = SimpleNamespace(
+            model=model, moe_backend="emulation", linear_backend="emulation", mxfp8_linear_qdq=True
+        )
+        with patch.dict(sys.modules, {"vllm.config": SimpleNamespace(KernelConfig=dict)}):
+            write_json(model / "config.json", {"quantization_config": config})
+            base = engine.kernel_options(args)
+            self.assertEqual(base["kernel_config"]["moe_backend"], "auto")
+            self.assertNotIn("worker_cls", base)
+            args.moe_weight_only = "all"
+            with self.assertRaisesRegex(ValueError, "compatible routed experts"):
+                engine.kernel_options(args)
+            args.moe_weight_only = None
+            groups["fallback"] = {"format": "mxfp8-quantized", "targets": [".mlp.experts."]}
+            write_json(model / "config.json", {"quantization_config": config})
+            mixed = engine.kernel_options(args)
+            self.assertEqual(mixed["kernel_config"], base["kernel_config"])
+            self.assertEqual(mixed["additional_config"]["autoquant_experts"], {"MXFP8": "block"})
 
     def test_emulation_checks_are_explicit(self):
         model = self.work / "model"

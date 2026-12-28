@@ -1,5 +1,3 @@
-# GLM-5 and GLM-4 MoE: FP8 RTN linears and NVFP4 GPTQ routed experts.
-# AutoQuant excludes flat draft blocks using num_hidden_layers.
 global:
   save_path: /path/to/variant
 
@@ -23,7 +21,6 @@ compression:
     args:
       gpu_memory_utilization: 0.65
       max_num_batched_tokens: 2048
-      # genconfig derives the hook filter from the active groups and HF index.
   quantization:
     name: mixed
     save_name: compressed-tensors

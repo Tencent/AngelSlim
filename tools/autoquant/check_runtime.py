@@ -15,8 +15,10 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 
-def inspect_config(model, supported, get_config, *, hy4_text_only=False):
+def inspect_config(model, supported, get_config, *, hy4_text_only=False, vllm_version=None):
     """Registry and checkpoint parser support are distinct requirements."""
+    from tools.autoquant.quant.adapters import hy4
+
     model = model.resolve(strict=True)
     config = json.loads((model / "config.json").read_text(encoding="utf-8"))
     arch = config.get("architectures") or []
@@ -31,37 +33,15 @@ def inspect_config(model, supported, get_config, *, hy4_text_only=False):
     try:
         kwargs = {}
         if hy4_text_only:
-            from tools.autoquant.quant.adapters.hy4 import text_options
-
-            info["hy4_text_options"] = text_options(model)
+            info["hy4_text_options"] = hy4.text_options(model, config=config)
             kwargs["hf_overrides_kw"] = info["hy4_text_options"]["hf_overrides"]
         parsed = get_config(str(model), trust_remote_code=False, **kwargs)
-        if hy4_text_only:
-            text = config["text_config"]
-            resolved = getattr(parsed, "text_config", None)
-            if (
-                getattr(parsed, "architectures", None) != arch
-                or getattr(parsed, "model_type", None) != kwargs["hf_overrides_kw"]["model_type"]
-                or any(
-                    getattr(resolved, key, None) != text[key]
-                    for key in (
-                        "num_hidden_layers",
-                        "hidden_size",
-                        "n_routed_experts",
-                        "num_experts_per_tok",
-                        "index_topk",
-                        "mlp_layer_types",
-                        "indexer_types",
-                        "learnable_sink",
-                        "swiglu_limit",
-                        "enable_ihc",
-                        "enable_lm_head_fp32",
-                    )
-                    if text.get(key) is not None
-                )
-            ):
-                raise ValueError("HY4 text config changed during resolution")
+        if hy4_text_only or hy4.runtime_architectures(config) == [hy4.FLASH_ARCH]:
+            hy4.verify_text_config(config, parsed)
             info["resolved_model_type"] = parsed.model_type
+            info["resolved_architectures"] = parsed.architectures
+            info["registered"] = sorted(set(parsed.architectures).intersection(supported))
+            hy4.check_flash_weights(model, config, vllm_version)
         info["parsed_config"] = type(parsed).__name__
     except (KeyError, OSError, TypeError, ValueError, ImportError, RuntimeError) as exc:
         info["config_error"] = f"{type(exc).__name__}: {exc}"
@@ -109,7 +89,13 @@ def main(argv=None):
         supported = ModelRegistry.get_supported_archs()
         for model in args.model:
             result["models"].append(
-                inspect_config(model, supported, get_config, hy4_text_only=args.hy4_text_only)
+                inspect_config(
+                    model,
+                    supported,
+                    get_config,
+                    hy4_text_only=args.hy4_text_only,
+                    vllm_version=result["packages"]["vllm"]["version"],
+                )
             )
         if args.cuda:
             if not torch.cuda.is_available():

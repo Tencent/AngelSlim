@@ -4,6 +4,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -25,7 +26,56 @@ from evaluation.vllm_options import determinism  # noqa: E402
 from tools.autoquant import expctl  # noqa: E402
 from tools.autoquant.quant import genconfig, recipe  # noqa: E402
 from tools.autoquant.quant.adapters.base import EXPERT  # noqa: E402
-from tools.autoquant.quant.calib_data import check_config  # noqa: E402
+from tools.autoquant.quant.prepare import jsonl  # noqa: E402
+
+
+def check_config(config, require_images=False, requirements=None):
+    if requirements is None:
+        from angelslim.utils.config_parser import SlimConfigParser
+
+        requirements = recipe.calibration(
+            SlimConfigParser()._get_configs(config).compression_config
+        )
+    backend = requirements[0]
+    if backend == "none":
+        if require_images:
+            raise ValueError("data-free recipe cannot satisfy --require-images")
+        return {"rows": 0, "sha256": None, "sources": {}, "image_rows": 0}
+    dataset = config.get("dataset")
+    if not dataset or not dataset.get("data_path"):
+        raise ValueError(f"{backend} calibration requires a local dataset.data_path")
+    args = (config["compression"].get("calibrate") or {}).get("args") or {}
+    if args.get("language_model_only", args.get("hy4_text_only", False)) and require_images:
+        raise ValueError("--require-images conflicts with text-only calibration")
+    data = Path(dataset["data_path"])
+    sources, seen_images, sha = Counter(), set(), hashlib.sha256()
+    image_rows, count = 0, 0
+    for count, row in enumerate(jsonl(data), 1):
+        text = row.get("applied_message") or row.get("text")
+        images = row.get("images", [])
+        if not isinstance(text, str) or not text.strip() or not isinstance(images, list):
+            raise ValueError(f"row {count}: expected text and optional images[]")
+        for name in images:
+            if not isinstance(name, str) or Path(name).name != name or not name:
+                raise ValueError(f"row {count}: expected local filename under images/")
+            if name not in seen_images:
+                sha.update(hashlib.sha256((data.parent / "images" / name).read_bytes()).digest())
+                seen_images.add(name)
+        image_rows += bool(images)
+        sources[str(row.get("source", "unknown"))] += 1
+        sha.update(json.dumps(row, sort_keys=True).encode())
+    num_samples = dataset.get("num_samples", 0)
+    if not count or num_samples not in (0, count):
+        raise ValueError(f"{count} rows: need nonempty data and num_samples=0 or row count")
+    if require_images and not image_rows:
+        raise ValueError("multimodal calibration requested but no row contains an image")
+    return {
+        "rows": count,
+        "sources": dict(sources),
+        "image_rows": image_rows,
+        "images": len(seen_images),
+        "sha256": sha.hexdigest(),
+    }
 
 
 def stage(run, name, status, note="", **paths):
@@ -90,8 +140,15 @@ def preflight(path, require_images):
     }
     if backend == "vllm":
         inputs["determinism"] = determinism()
+        if not collect_h and not adapter.vision:
+            # Do not reuse activation statistics collected from decoded padding.
+            inputs["text_input"] = "masked_token_ids"
         if calib.args.get("language_model_only") and adapter.text_model_check:
             inputs["model_check"] = adapter.text_model_check
+        # Only BF16 statistics are shared. Fit each transform in its own run directory.
+        runtime = inputs["calibrate"]
+        args = {k: v for k, v in runtime["args"].items() if k not in ("smooth", "r1_rot")}
+        inputs["calibrate"] = {**runtime, "args": args}
     key = digest(inputs)
     formats = {g: item["format"] for g, item in comp.quantization.config_groups.items()}
     expert_formats = {
@@ -184,12 +241,18 @@ def collect(config, inputs, folder):
             check=True,
         )
     bind_cache(config, folder)
-    run_calibration(config, str(path), model_check=inputs.get("model_check"))
+    run_calibration(config, str(path), model_check=inputs.get("model_check"), fit_plan=False)
 
 
 def check_cache(folder, inputs):
     if inputs["collect_hessian"]:
+        from angelslim.compressor.quant.vllm_calib.hessian_collect import (
+            hessian_weighting,
+        )
+
         meta = read_json(folder / "hessian/hessian_meta.json")
+        if meta.get("weighting", {}) != hessian_weighting(inputs["calibrate"]["args"]):
+            raise ValueError("cached Hessian weighting differs from the recipe")
         if not meta["groups"] or any(
             not (folder / "hessian" / g["file"]).is_file() for g in meta["groups"].values()
         ):
@@ -203,6 +266,8 @@ def check_cache(folder, inputs):
 
 
 def calibrate(config, manifest):
+    from angelslim.compressor.quant.ckpt_convert import run_smoothing, smoothing_options
+
     cache = Path(manifest["cache_dir"])
     cache.parent.mkdir(parents=True, exist_ok=True)
     with cache.with_suffix(".lock").open("a") as lock:
@@ -218,6 +283,21 @@ def calibrate(config, manifest):
         else:
             check_cache(cache, manifest["inputs"])
     bind_cache(config, cache)
+    if smoothing_options(config):
+        # Pass the resolved recipe, including group order and any text-only overrides.
+        comp = config.compression_config
+        recipe = {
+            "model": {"name": config.model_config.name, "model_path": manifest["model_path"]},
+            "dataset": manifest["inputs"]["dataset"],
+            "compression": {
+                "calibrate": vars(comp.calibrate),
+                "quantization": vars(comp.quantization),
+            },
+        }
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "collector.yaml"
+            path.write_text(yaml.safe_dump(recipe, sort_keys=False), encoding="utf-8")
+            run_smoothing(config, str(path), model_check=manifest["inputs"].get("model_check"))
 
 
 def audit_records(spec, expected):
@@ -356,7 +436,10 @@ def produce(config, manifest, run, resume=False, max_gptq_fallbacks=0):
                 note = "native HF PTQ completed"
             else:
                 spec = spec_from_config(config)
-                convert_checkpoint(spec, stage="quant", skip_existing=resume)
+                # A refit may select a different basis. Never mix old shards with a new plan.
+                convert_checkpoint(
+                    spec, stage="quant", skip_existing=resume and not spec.smooth_plan
+                )
                 hits, fallback = audit_records(spec, manifest["group_hits"])
                 manifest.update(quantized_tensors=hits, gptq_fallbacks=fallback)
                 write_json(record, manifest)

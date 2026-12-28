@@ -122,6 +122,11 @@ def checked_rows(path, grader="exact_match"):
                 common.check_puzzle_url(row["answer"])
             if grader == "math_boxed" and graders.parse_math(row["answer"]) is None:
                 raise ValueError(f"{path}:{line_no}: unsupported math_boxed reference")
+            if grader == "json_equal":
+                try:
+                    json.dumps(json.loads(row["answer"]), allow_nan=False)
+                except (ValueError, RecursionError) as exc:
+                    raise ValueError(f"{path}:{line_no}: invalid JSON reference") from exc
             count += 1
             yield row
     if not count:
@@ -275,6 +280,10 @@ def task_protocol(specs, args):
         raise ValueError(
             "local JSONL has no training split; cannot use held-out examples as shots"
         )
+    if (args.backend != "vllm" or args.baseline) and common.linear_transforms(
+        common.read_json(args.model / "config.json")
+    ):
+        raise ValueError("online activation transforms require a vLLM candidate run")
     check_rendered(specs, args)
     protocol = {
         "lm_eval": version("lm_eval"),

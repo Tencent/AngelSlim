@@ -22,6 +22,7 @@
 </p>
 
 ## 📣最新进展
+- [26/12/28] 我们发布了 **AngelAutoQ**，一套由 Agent 驱动的本地自动量化搜索框架，打通了面向大模型量化的敏感度诊断、混合精度配方探索、多指标 QDQ 仿真打分与离线评测准入闭环。[[文档]](docs/source/features/quantization/angelautoq.md) | [[代码]](tools/autoquant/README_cn.md) 🔥🔥🔥
 - [26/11/26] 我们在 [**AngelSpec**](https://github.com/Tencent/AngelSpec) 中开源了 [**DFly2**](https://arxiv.org/abs/2611.34776) 的训练代码。DFly2 是随 [**Hy4**](https://huggingface.co/tencent/Hy4) 与 [**Hy4 flash**](https://huggingface.co/tencent/Hy4-flash) 发布的投机解码草稿模型，长上下文与 Agent 场景最高提速 **4.2 倍**。[[Paper]](https://arxiv.org/abs/2611.34776) | [[GitHub]](https://github.com/Tencent/AngelSpec) | [[Hugging Face]](https://huggingface.co/collections/AngelSlim/angelspec) 🔥🔥🔥
 - [26/11/25] 我们已经发布 Hy4 flash [gguf](https://huggingface.co/AngelSlim/Hy4-flash-GGUF)用来端侧推理, 并且特别支持了Strata 高性能版本 [(hy4-flash-hpc 分支)](https://github.com/Niko1221/Strata/pull/7120)，能够在 4090 (24GB显存) PC 上达到 58 TPS ! 同时提供了 llama.cpp 高性能版本[patch](https://huggingface.co/AngelSlim/Hy4-flash-GGUF/tree/main/patch)。🔥🔥🔥 
 - [26/11/24] 我们已支持 [**Hy-MT3**](https://huggingface.co/collections/tencent/hy-mt3) 的多种量化权重，包括云端版本以及端侧GGUF模型。🔥🔥🔥

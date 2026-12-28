@@ -60,10 +60,18 @@ _scale_observers = []
 _installed = False
 
 
-def register_observer(fn):
-    """``fn(stage, hidden_states, topk_ids, global_num_experts, w1)``; w1 is ``w13_weight``."""
-    if fn not in _observers:
-        _observers.append(fn)
+def register_observer(fn, *, with_weights=False):
+    """Opt in to a sixth argument containing the router weights for each token slot."""
+    if (fn, with_weights) not in _observers:
+        _observers.append((fn, with_weights))
+
+
+def _observe(stage, x, ids, count, w1, weights):
+    for fn, with_weights in _observers:
+        if with_weights:
+            fn(stage, x, ids, count, w1, weights)
+        else:
+            fn(stage, x, ids, count, w1)
 
 
 def register_scale_observer(fn):
@@ -115,12 +123,11 @@ def install():
         if _observers or _scale_observers:
             # Resolved the same way apply() does before using it.
             n = w1.shape[0] if global_num_experts == -1 else global_num_experts
-            for obs in _observers:
-                obs("gate_up_proj", hidden_states, topk_ids, n, w1)
+            _observe("gate_up_proj", hidden_states, topk_ids, n, w1, topk_weights)
             a1q_scale = args[1] if len(args) > 1 else kwargs.get("a1q_scale")
             for obs in _scale_observers:
                 obs("gate_up_proj", a1q_scale, w1)
-            _ctx.call = (topk_ids, n, w1)
+            _ctx.call = (topk_ids, n, w1, topk_weights)
         try:
             return orig_apply(self, output, hidden_states, w1, w2, topk_weights, topk_ids,
                               activation, global_num_experts, *args, **kwargs)  # fmt: skip
@@ -130,8 +137,7 @@ def install():
     def quantize_input(A, *args, **kwargs):
         call = getattr(_ctx, "call", None)
         if call is not None:
-            for obs in _observers:
-                obs("down_proj", A, *call)
+            _observe("down_proj", A, *call)
         out = orig_quant(A, *args, **kwargs)
         if call is not None:
             for obs in _scale_observers:

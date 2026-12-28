@@ -1,4 +1,3 @@
-# Qwen2/3 MoE: both split HF tensors and fused expert checkpoints.
 global:
   save_path: /path/to/variant
 model:

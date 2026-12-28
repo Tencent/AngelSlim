@@ -3,9 +3,8 @@
 [安装与完整命令](README.md) · [任务模板](PROMPT.md) · [quant-search](../../skills/quant-search/SKILL.md)
 
 **Agent 决定下一轮试什么，AngelSlim 执行量化，评测工具核对证据。** 同一组命令也可以手动运行。
-所有模型共用[校准入口](quant/prepare.py)。按实际架构查阅
-[Qwen](README.md#qwen)、[GLM](README.md#glm) 或 [HY4 Flash](README.md#hy4-flash) 的模板与限制。
-Skill 中的第 0 层保护和专家回退上限针对 HY4，不套用到其他模型。
+所有模型共用[校准入口](quant/prepare.py)，按实际架构查阅
+[模型模板与适配器](README.md#model-templates-and-adapters)。
 从仓库根目录执行。单个候选只需要一份完整 PTQ YAML，批量生成和逐层扫描才需要 `spec.yaml`。
 
 ## 单个候选：直接改模板副本
@@ -80,13 +79,12 @@ python3 "$AQ/quant/run_ptq.py" --dry-run \
 1. **模型与配方**：[adapters](quant/adapters/__init__.py) 根据模型配置和权重键识别架构。
    [genconfig.py](quant/genconfig.py) 可从模板生成一份或多份 `configs/<候选>.yaml`；
    [recipe.py](quant/recipe.py) 核对实际路由、采集过滤器和专家回退预算。
-2. **校准与导出**：[prepare.py](quant/prepare.py) 负责渲染和切分，
-   [calib_data.py](quant/calib_data.py) 用 `mix` 按配额混合来源，用 `check` 验证校准输入。
+2. **校准与导出**：[prepare.py](quant/prepare.py) 负责渲染、切分以及用 `--mix` 按配额混合来源。
    [run_ptq.py](quant/run_ptq.py) 校验数据、管理统计缓存并执行导出。
    对照 `<候选>/manifest.json` 的 `group_hits`、`quantized_tensors`（如有）、
    `gptq_fallbacks` 和 `ckpt_id`，确认 `checkpoints/<候选>/out/` 是实际产物。
    `--resume` 仅用于输入、配置不变的恢复。
-3. **KL 筛选**：[kl_score.py](judger/kl_score.py) 先生成参考，再独立执行 `score --bf16`。
+3. **多指标仿真筛选**：[kl_score.py](judger/kl_score.py) 先生成参考，再独立执行 `score --bf16`。
    `baseline/ref/self_check.json` 要求每条前向 KL 和 top-1 翻转率为零。
    只在 `quality.rankable` 为真时比较 `kl/kl_<候选>.json`。
    [report.py](judger/report.py) 按样本配对，加 `--baseline anchor --sensitivity-dir <目录>`
@@ -100,14 +98,8 @@ python3 "$AQ/quant/run_ptq.py" --dry-run \
    如需[独立复核](benchmarks/README.md#optional-final-holdout)，搜索前建 `holdout/`，
    锁定唯一候选后再测，不让复核结果回流选型。
 
-## HY4 和推理口径
+## 推理口径与评测说明
 
-- [HY4 Flash 模板](../../configs/Hy4_flash/ptq/mixed/Hy4_flash_autoquant_fp8.yaml)
-  与 [HY V4 VL 纯文本模板](../../configs/Hy4/ptq/mixed/Hy4_autoquant_fp8.yaml)
-  是不同入口。后者配合官方 vLLM 0.35.0 的 `--hy4-text-only`，不改源模型，
-  不跑视觉塔或 MTP。两份示例都使用 MXFP8 Linear 和分块 FP8 专家。纯文本示例
-  两组都用 RTN，无需校准；切换 GPTQ 要准备校准数据并采集 Hessian。
-  详见 [HY4 约束](../../skills/quant-search/SKILL.md#22-generate-variant-yamls)。
 - **用 vLLM 重载权重与是否做 QDQ 是两个问题。** `kernels` 是请求值，
   `execution.workers[].layers` 才是各卡实际使用的内核、精度和激活尺度。
   权重相同但激活精度不同的实验不能混排，软件仿真也不能证明原生内核加速。

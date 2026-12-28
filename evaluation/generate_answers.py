@@ -21,8 +21,10 @@ from evaluation.data_utils import (  # noqa: E402
     chat_options,
     context_limit,
     digest,
+    linear_transforms,
     local_rows,
     model_id,
+    read_json,
     write_json,
 )
 
@@ -82,6 +84,9 @@ def generate(args, *, engine=None):
     model = args.model.resolve(strict=True)
     if not model.is_dir():
         raise ValueError("expected a local model directory")
+    config = model / "config.json"
+    if engine is None and config.is_file() and linear_transforms(read_json(config)):
+        raise ValueError("use the benchmark runner's 'generate' command for online transforms")
     options = (engine or model_options).engine_options(args)
     if args.qwen3_yarn and options.get("language_model_only"):
         raise ValueError("Qwen3 YaRN cannot be combined with text-only mode")
@@ -113,12 +118,13 @@ def generate(args, *, engine=None):
     else:
         requested = engine.requested_kernels(args)
         kernels = engine.generation_kernels(args)
-    llm = LLM(model=str(model), **options, **kernels)
+    overrides = {**options, **kernels}
+    if "hf_overrides" in options and "hf_overrides" in kernels:
+        overrides["hf_overrides"] = {**options["hf_overrides"], **kernels["hf_overrides"]}
+    llm = LLM(model=str(model), **overrides)
     finish = None
     if engine is not None:
-        finish = engine.observe(
-            llm, model, {**options, **kernels}, linear_qdq=args.mxfp8_linear_qdq
-        )
+        finish = engine.observe(llm, model, overrides, linear_qdq=args.mxfp8_linear_qdq)
     sampling = SamplingParams(temperature=0, max_tokens=args.max_gen_toks)
     reasons = Counter()
     with atomic_output(args.output) as stream:

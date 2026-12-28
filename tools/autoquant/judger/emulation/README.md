@@ -41,9 +41,14 @@ check the loaded kernel, precision and `activation_scale` on each TP rank.
   Add `--mxfp8-linear-qdq` for W8A8. It rounds the input in 32-value blocks
   (E4M3 with E8M0 scales) and checks that every installed hook ran on every rank.
   This option does not change MoE scales.
+- **MXFP4 Linear.** With vLLM 0.35.0 and `amd-quark`, the same flags emulate
+  MXFP8 inputs only for groups exported with `act: mxfp8`. Groups with `act: none`
+  stay weight-only. Omit `--mxfp8-linear-qdq` for the weight-only control.
+  Check `activation_scale`: `block_fp32` is not MXFP8 (`block`).
 - **Routed experts.** `--moe-backend emulation` and `--moe-backend emulation_pertoken`
   select a model-local CUDA worker only for compatible compressed-tensors expert
-  groups. BF16 experts retain normal vLLM selection. Both modes round the MXFP8
+  groups. BF16 and block FP8 experts retain native vLLM selection, including in
+  controls without MXFP8 experts. Both modes round the MXFP8
   gate/up input and post-activation down input with 32-wide block scales, including
   in a mixed checkpoint.
 - **NVFP4 scale policy.** For the [Qwen MoE recipe](../../../../configs/qwen3/ptq/mixed/qwen3_moe_mxfp8_nvfp4_gptq.yaml),

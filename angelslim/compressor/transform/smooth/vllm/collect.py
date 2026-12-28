@@ -26,12 +26,20 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
-from vllm import LLM, SamplingParams
-
 from .....utils.yaml_args import apply_yaml_config
 from ....quant.vllm_calib import worker_bootstrap
-from ....quant.vllm_calib.llm import apply_on_draft_model, patch_hpc_version
+from ....quant.vllm_calib.llm import (
+    add_model_args,
+    apply_on_draft_model,
+    check_loaded_model,
+    collector_hf_inputs,
+    collector_options,
+    patch_hpc_version,
+    text_prompts,
+)
 from ..config import SmoothAlphaSearchConfig
+from ..core.stats_search import search_offline_plan
+from ..struct import input_name, resolve_model_name
 from . import (
     SmoothAlphaSearcher,
     get_smooth_stats,
@@ -59,12 +67,10 @@ def parse_args(argv=None):
     parser.add_argument("--profile", default=None, help=argparse.SUPPRESS)
 
     # Model configuration
-    parser.add_argument("--model-path", type=str, help="Path to the model directory")
-    parser.add_argument(
-        "--hf-overrides", type=json.loads, help="Runtime HF config overrides (JSON)"
-    )
+    add_model_args(parser)
     parser.add_argument(
         "--ptq-data-path",
+        "--data-path",
         type=str,
         help="Path to the PTQ calibration data (JSONL format)",
     )
@@ -72,6 +78,11 @@ def parse_args(argv=None):
 
     # Model loading
     parser.add_argument("--tp-size", type=int, default=1, help="Tensor parallel size (default: 1)")
+    parser.add_argument("--block-size", type=int)
+    parser.add_argument("--max-num-batched-tokens", type=int)
+    parser.add_argument("--max-model-len", type=int)
+    parser.add_argument("--gpu-memory-utilization", type=float)
+    parser.add_argument("--attention-backend")
     parser.add_argument(
         "--skip-weight-loading",
         action="store_true",
@@ -303,7 +314,6 @@ def parse_args(argv=None):
             raise ValueError("Top level of Smooth YAML must be a mapping")
     runtime = ((raw.get("compression") or {}).get("calibrate") or {}).get("args") or {}
     from ....quant.ckpt_convert import smooth_options
-    from ..struct import resolve_model_name
 
     model_name = args.model_name or (raw.get("model") or {}).get("name") or raw.get("model_name")
     options = smooth_options(
@@ -333,7 +343,9 @@ def parse_args(argv=None):
         overrides["model_name"] = model_name
         args.offline_config = normalize_offline_config(raw, **overrides)
     else:
+        model_check = getattr(args, "model_check", None)
         apply_yaml_config(parser, args)
+        args.model_check = model_check
         if args.hf_overrides is not None and not isinstance(args.hf_overrides, dict):
             parser.error("hf_overrides must be a mapping")
 
@@ -428,6 +440,8 @@ def main(argv=None):
         collect_offline_stats(args.offline_config)
         return search_offline_plan(args.offline_config)
 
+    from vllm import LLM, SamplingParams
+
     collect_attn, collect_down_proj, collect_moe = _resolve_scopes(args)
 
     # ------------------------------------------------------------------
@@ -490,19 +504,22 @@ def main(argv=None):
         disable_log_stats=False,
         enforce_eager=True,
         enable_chunked_prefill=True,
-        max_num_batched_tokens=16384,
-        gpu_memory_utilization=0.75,
+        max_num_batched_tokens=args.max_num_batched_tokens or 16384,
+        gpu_memory_utilization=args.gpu_memory_utilization or 0.75,
         tensor_parallel_size=args.tp_size,
         distributed_executor_backend=args.distributed_executor_backend,
         enable_expert_parallel=False,
         max_num_seqs=args.batch_size,
-        max_model_len=args.max_length + 16,
+        max_model_len=args.max_model_len or args.max_length + 16,
         speculative_config=speculative_config,
         # vllm_calib.hooks observes TritonExperts; other MoE backends bypass it.
         moe_backend="triton",
-        **({"hf_overrides": args.hf_overrides} if args.hf_overrides else {}),
+        **({"block_size": args.block_size} if args.block_size else {}),
+        **({"attention_backend": args.attention_backend} if args.attention_backend else {}),
+        **collector_options(args),
     )
     llm.llm_engine.collective_rpc(worker_bootstrap())
+    check_loaded_model(llm, args)
 
     if args.skip_weight_loading:
         print("\n" + "!" * 80)
@@ -552,42 +569,15 @@ def main(argv=None):
 
     num_search = args.num_search_samples if args.enable_alpha_search else 0
     total_samples = args.num_samples + num_search
-
-    from .....engine import Engine
-
-    slim_engine = Engine()
-    slim_engine.slim_model = llm
-    slim_engine.series = "LLM"
-    slim_engine.slim_model.tokenizer = tokenizer
-    slim_engine.slim_model.model = llm
-    slim_engine.slim_model.model.device = "cpu"
-    dataset = slim_engine.prepare_data(
-        data_path=args.ptq_data_path,
-        max_length=args.max_length,
-        num_samples=total_samples,
-        shuffle=False,
-        inference_settings=None,
-        use_audio_in_video=False,
-    )
-
-    # Materialise DataLoader into a list so we can slice it
-    all_data = list(dataset)
-    print(f"Total dataset samples loaded: {len(all_data)}")
-
-    # Split: first num_samples for smooth stat, next num_search for alpha search
-    smooth_dataset = all_data[: args.num_samples]
-    smooth_prompts = [tokenizer.decode(data["input_ids"][0]) for data in smooth_dataset]
+    prompts = text_prompts(args, tokenizer, num_samples=total_samples)
+    smooth_prompts = prompts[: args.num_samples]
     print(f"Smooth prompts: {len(smooth_prompts)}")
 
-    search_prompts = []
-    if args.enable_alpha_search and num_search > 0:
-        search_dataset = all_data[args.num_samples : args.num_samples + num_search]
+    search_prompts = prompts[args.num_samples : total_samples]
+    if search_prompts:
         search_max_len = args.search_max_length or args.max_length
-        for data in search_dataset:
-            ids = data["input_ids"][0]
-            if search_max_len < args.max_length:
-                ids = ids[:search_max_len]
-            search_prompts.append(tokenizer.decode(ids))
+        for prompt in search_prompts:
+            prompt["prompt_token_ids"] = prompt["prompt_token_ids"][:search_max_len]
         print(f"Search prompts: {len(search_prompts)} (max_length={search_max_len})")
 
     # ------------------------------------------------------------------
@@ -716,7 +706,6 @@ def normalize_offline_config(raw, model_path=None, output_dir=None, **overrides)
     """Resolve offline Smooth options; explicit CLI flags override YAML."""
     from ....quant.ckpt_convert import smooth_options
     from ....quant.vllm_calib.llm import flatten_angelslim_yaml
-    from ..struct import resolve_model_name
 
     config = dict(
         num_samples=128,
@@ -738,12 +727,21 @@ def normalize_offline_config(raw, model_path=None, output_dir=None, **overrides)
         image_dir=None,
         image_embeds_dir=None,
         attention_backend=None,
+        cpu_offload_gb=None,
+        cpu_offload_params=None,
     )
     if "compression" in raw:
         flat = flatten_angelslim_yaml(raw)
         # Calibration may use a no-draft card; search uses the full checkpoint.
         runtime = ((raw.get("compression") or {}).get("calibrate") or {}).get("args") or {}
         config["calibration_model_path"] = runtime.get("model_path")
+        cache = flat.get("image_embeds_dir")
+        if (
+            cache
+            and "image_embeds_dir" not in runtime
+            and not (Path(cache) / "manifest.json").is_file()
+        ):
+            flat.pop("image_embeds_dir")
         aliases = {"ptq_data_path": "data_path", "batch_size": "max_num_seqs"}
         for key in (
             "ptq_data_path",
@@ -759,7 +757,16 @@ def normalize_offline_config(raw, model_path=None, output_dir=None, **overrides)
             "gpu_memory_utilization",
             "attention_backend",
             "max_model_len",
+            "block_size",
             "hf_overrides",
+            "trust_remote_code",
+            "language_model_only",
+            "dtype",
+            "enable_prefix_caching",
+            "async_scheduling",
+            "numa_bind",
+            "cpu_offload_gb",
+            "cpu_offload_params",
         ):
             if key in flat:
                 config[aliases.get(key, key)] = flat[key]
@@ -788,6 +795,8 @@ def normalize_offline_config(raw, model_path=None, output_dir=None, **overrides)
         config["model_path"] = model_path
     if output_dir is not None:
         config["run_root"] = output_dir
+    # Only the launcher may supply an importable worker callback.
+    config.pop("model_check", None)
     config.update(overrides)
     if config.get("hf_overrides") is not None and not isinstance(config["hf_overrides"], dict):
         raise ValueError("hf_overrides must be a mapping")
@@ -818,23 +827,17 @@ def normalize_offline_config(raw, model_path=None, output_dir=None, **overrides)
         raise ValueError("Offline Smooth sample_offset must be nonnegative")
     if config.get("skip_weight_loading") or config.get("enable_mtp"):
         raise ValueError("Offline Smooth requires real trunk weights and no speculative decoding")
+    if config.get("language_model_only"):
+        config["image_embeds_dir"] = None
     return config
 
 
 def collect_offline_stats(config):
     """Collect seeded Smooth samples in a separate BF16 engine."""
-    from transformers import AutoTokenizer
-
     from ....quant.vllm_calib import image_embeds
-    from ....quant.vllm_calib.llm import (
-        attention_backend,
-        build_prompts,
-        hf_config,
-        load_records,
-    )
+    from ....quant.vllm_calib.llm import attention_backend, build_prompts, load_records
     from ..core.stats_search import (
         TensorReader,
-        input_name,
         offline_group_specs,
         save_smooth_stats,
         smooth_selection,
@@ -842,6 +845,13 @@ def collect_offline_stats(config):
 
     reader = TensorReader(config["model_path"], config["model_name"])
     specs = offline_group_specs(reader, **smooth_selection(config))
+    replay = set()
+    mode = config.get("flatquant", {}).get("reconstruction")
+    if mode in ("block", "subblock"):
+        from ...flatquant_replay import block_groups
+
+        for _, members in block_groups(reader, specs, joint_mlp=mode == "block"):
+            replay.update(spec["name"] for spec in members)
     expected = {input_name(key) for spec in specs for key in spec["targets"]}
     expected.update(input_name(spec["producer"]) for spec in specs if "producer" in spec)
     root = Path(config["run_root"]) / "smooth"
@@ -859,10 +869,20 @@ def collect_offline_stats(config):
     if count <= 0 or offset < 0 or offset + count > len(records):
         raise ValueError(f"requested {offset}+{count} from {len(records)} usable records")
     records = records[offset : offset + count]
-    metadata = hf_config(config["model_path"], config.get("hf_overrides"))
+    args = SimpleNamespace(**config)
+    options = collector_options(args)
+    text_only = options.get("language_model_only", False)
+    if text_only and any(row["images"] for row in records):
+        raise ValueError("language-model-only calibration cannot use images")
+    options.setdefault("trust_remote_code", not text_only)
+    options.setdefault("dtype", "bfloat16")
+    options.setdefault("enable_prefix_caching", False)
+    options.setdefault("async_scheduling", False)
+    metadata, tokenizer = collector_hf_inputs(args, options)
     image_pad_id = getattr(metadata, "image_token_id", None)
-    vlm = image_pad_id is not None or getattr(metadata, "vision_config", None) is not None
-    tokenizer = AutoTokenizer.from_pretrained(config["model_path"], trust_remote_code=True)
+    vlm = not text_only and (
+        image_pad_id is not None or getattr(metadata, "vision_config", None) is not None
+    )
     prompts, n_mm, max_images = build_prompts(
         records,
         tokenizer,
@@ -874,22 +894,22 @@ def collect_offline_stats(config):
     if len(prompts) != count:
         raise RuntimeError(f"Smooth requires all {count} selected records; built {len(prompts)}")
     print(f"[smooth] {count} prompts, {n_mm} multimodal, seed={config['seed']}", flush=True)
+    from vllm import LLM, SamplingParams
+
     previous_cache = os.environ.get("VLLM_IMAGE_EMBEDS_DIR")
     llm = None
     hooks_started = False
     try:
-        if config.get("image_embeds_dir"):
+        if text_only:
+            os.environ.pop("VLLM_IMAGE_EMBEDS_DIR", None)
+        elif config.get("image_embeds_dir"):
             os.environ["VLLM_IMAGE_EMBEDS_DIR"] = config["image_embeds_dir"]
         kwargs = dict(
             model=config["calibration_model_path"],
-            trust_remote_code=True,
-            dtype="bfloat16",
             tensor_parallel_size=config["tp_size"],
             distributed_executor_backend=config["distributed_executor_backend"],
             enforce_eager=True,
             enable_chunked_prefill=True,
-            enable_prefix_caching=False,
-            async_scheduling=False,
             enable_expert_parallel=False,
             moe_backend="triton",
             max_num_batched_tokens=config["max_num_batched_tokens"],
@@ -900,7 +920,10 @@ def collect_offline_stats(config):
             attention_backend=attention_backend(
                 config["model_path"], config.get("attention_backend")
             ),
+            **options,
         )
+        if config.get("block_size") is not None:
+            kwargs["block_size"] = config["block_size"]
         if vlm or max_images:
             # VL checkpoints need vision options even for text-only samples.
             kwargs.update(
@@ -909,10 +932,9 @@ def collect_offline_stats(config):
                 mm_encoder_attn_backend="TORCH_SDPA",
                 **image_embeds.engine_kwargs(),
             )
-        if config.get("hf_overrides"):
-            kwargs["hf_overrides"] = config["hf_overrides"]
         llm = LLM(**kwargs)
         llm.llm_engine.collective_rpc(worker_bootstrap())
+        check_loaded_model(llm, args)
         hooks_started = True
         setup = llm.apply_model(
             partial(
@@ -922,7 +944,8 @@ def collect_offline_stats(config):
                 seed=config["seed"],
                 num_hidden_layers=int(reader.config["num_hidden_layers"]),
                 stat_names=sorted(expected),
-                image_embeds_dir=config.get("image_embeds_dir") or previous_cache,
+                replay_names=sorted(replay),
+                image_embeds_dir=os.environ.get("VLLM_IMAGE_EMBEDS_DIR"),
             )
         )
         if len(setup) != config["tp_size"] or any(set(s["names"]) != expected for s in setup):
@@ -963,45 +986,6 @@ def collect_offline_stats(config):
             else:
                 os.environ["VLLM_IMAGE_EMBEDS_DIR"] = previous_cache
             gc.collect()
-
-
-def search_offline_plan(config):
-    """Search scales and save the compensation plan."""
-    from safetensors.torch import save_file
-
-    from ..core.stats_search import (
-        build_plan,
-        save_smooth_stats,
-        search_offline_scales,
-        smooth_selection,
-    )
-
-    root = Path(config["run_root"]) / "smooth"
-    report = search_offline_scales(
-        SimpleNamespace(
-            **{
-                **config,
-                "stats": root / "stats.json",
-                "samples": root / "samples.safetensors",
-                "output": root / "search.json",
-            }
-        )
-    )
-    plan, scales = build_plan(
-        config["model_path"],
-        json.loads((root / "stats.json").read_text())["stats"],
-        report["selected_alpha"],
-        config["smooth_min"],
-        config["smooth_max"],
-        selection=smooth_selection(config),
-        model_name=config["model_name"],
-    )
-    (root / "plan").mkdir(parents=True, exist_ok=True)
-    save_file(scales, str(root / "plan" / plan["scale_file"]))
-    path = root / "plan" / "smooth_plan.json"
-    save_smooth_stats(plan, path)
-    print(f"[smooth] plan: {path}", flush=True)
-    return str(path)
 
 
 if __name__ == "__main__":

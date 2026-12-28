@@ -530,6 +530,8 @@ class FP8Blockwise(SaveFormat):
 
 def finalize(spec):
     """Merge the per-shard records into the index and write ``config.json``."""
+    from ...transform.linear_transforms import ONLINE, export_online
+
     rec = _read_records(spec)
     for (g, tpl, reason), n in sorted(rec["fallback"].items()):
         print(f"[gptq->rtn] {g}: {tpl} x{n} ({reason})", flush=True)
@@ -542,6 +544,17 @@ def finalize(spec):
     groups = build_groups(spec.config_groups, spec.algorithm, spec.gptq, spec.legacy)
     save = get_save_format(spec.save_name)
     save.update_config(spec, groups, rec, config)
+    if any(g.transform == "r1_rot" for g in groups):
+        config["angelslim_r1"] = {
+            "block_size": spec.r1_block_size,
+            "disable_mtp": spec.disable_mtp,
+        }
+        if spec.disable_mtp:
+            for section in (config, config.get("text_config") or {}):
+                section["num_nextn_predict_layers"] = 0
+                section.pop("angelspec_mtp", None)
+    if any(g.transform in ONLINE for g in groups):
+        export_online(spec, config)
     with open(os.path.join(spec.save_path, "config.json"), "w", encoding="utf-8") as f:
         json.dump(config, f, indent=save.indent)
     shutil.rmtree(os.path.join(spec.save_path, RECORDS_DIR), ignore_errors=True)

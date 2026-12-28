@@ -6,8 +6,11 @@
 from __future__ import annotations
 
 from importlib.metadata import version
+from pathlib import Path
 
 from evaluation import vllm_options as model_options
+from evaluation.data_utils import linear_transforms, original_config, read_json
+from tools.autoquant.quant.adapters import hy4
 
 from . import emulation, execution
 
@@ -30,17 +33,22 @@ def add_engine_args(parser):
     )
 
 
+def _text_options(args, config=None):
+    if getattr(args, "hy4_text_only", False):
+        if args.trust_remote_code:
+            raise ValueError("HY4 text mode requires the built-in vLLM implementation")
+        if config is None:
+            config = read_json(Path(args.model) / "config.json")
+        return hy4.text_options(args.model, config=original_config(config))
+    if getattr(args, "bf16_expert_offload_gb", 0):
+        raise ValueError("--bf16-expert-offload-gb requires --hy4-text-only")
+    return {}
+
+
 def engine_options(args):
     kwargs = model_options.engine_options(args)
     kwargs["worker_extension_cls"] = "tools.autoquant.judger.emulation.LinearQDQWorker"
-    if getattr(args, "hy4_text_only", False):
-        from tools.autoquant.quant.adapters.hy4 import text_options
-
-        if args.trust_remote_code:
-            raise ValueError("HY4 text mode requires the built-in vLLM implementation")
-        kwargs.update(text_options(args.model))
-    elif getattr(args, "bf16_expert_offload_gb", 0):
-        raise ValueError("--bf16-expert-offload-gb requires --hy4-text-only")
+    kwargs.update(_text_options(args))
     return kwargs
 
 
@@ -48,11 +56,9 @@ def reference_options(args):
     """Record the same policy in both protocols but never offload packed candidate weights."""
     if not getattr(args, "hy4_text_only", False):
         return {}
-    from tools.autoquant.quant.adapters.hy4 import expert_offload
-
     return {
         "kernel_config": {"moe_backend": "triton"},
-        **expert_offload(args.bf16_expert_offload_gb),
+        **hy4.expert_offload(args.bf16_expert_offload_gb),
     }
 
 
@@ -71,24 +77,58 @@ def kernel_options(args):
     if args.mxfp8_linear_qdq and args.linear_backend != "emulation":
         raise ValueError("--mxfp8-linear-qdq requires --linear-backend emulation")
     weight_only = getattr(args, "moe_weight_only", None)
-    if weight_only and args.moe_backend not in ("emulation", "emulation_pertoken"):
-        raise ValueError("--moe-weight-only requires an explicit emulation backend")
     moe = args.moe_backend
-    kwargs = {}
+    scales = {}
     if moe in ("emulation", "emulation_pertoken"):
-        scales = emulation.expert_scales(emulation.expert_formats(args.model), moe, weight_only)
-        if scales:
-            # A global override would break unquantized experts in mixed MoEs.
-            kwargs["worker_cls"] = "tools.autoquant.judger.emulation.experts.EmulationWorker"
-            kwargs["additional_config"] = {"autoquant_experts": scales}
+        formats = emulation.expert_formats(args.model)
+        scales = emulation.expert_scales(formats - {"FP8"}, moe, weight_only)
+        if "FP8" in formats and not scales:
+            # Match the native FP8 selection used alongside emulated experts.
             moe = "auto"
+    elif weight_only:
+        raise ValueError("--moe-weight-only requires an explicit emulation backend")
+    kwargs = {}
+    path = Path(args.model) / "config.json"
+    config = read_json(path) if path.is_file() else {}
+    if args.linear_backend == "emulation":
+        text = config.get("text_config") or config
+        quant = config.get("quantization_config") or text.get("quantization_config") or {}
+        # Let the hook own activation rounding; never requantize the packed weights.
+        targets = {name: {"activation": None} for name, _ in emulation.mxfp4_linears(quant)}
+        if targets:
+            kwargs["quantization_config"] = {"targets": targets}
+    if online := linear_transforms(config):
+        from angelslim.compressor.transform.smooth.struct import learned_layout
+
+        layout = learned_layout(online["model_name"])
+        if any(layout.describe(name)[0] == "moe" for name in online["targets"]):
+            if moe in ("auto", "triton"):
+                moe = "triton"
+            elif scales != {"MXFP8": "block"}:
+                raise ValueError(
+                    "online MoE transforms require modular Triton experts or MXFP8 block emulation"
+                )
+        # Architecture recovery is checkpoint-specific, not part of the BF16 protocol.
+        kwargs["hf_overrides"] = {
+            **_text_options(args, config).get("hf_overrides", {}),
+            "architectures": hy4.runtime_architectures(original_config(config)),
+        }
+    if scales:
+        # A global override would break unquantized experts in mixed MoEs.
+        kwargs["worker_cls"] = "tools.autoquant.judger.emulation.experts.EmulationWorker"
+        kwargs["additional_config"] = {"autoquant_experts": scales}
+        moe = "auto"
     kwargs.update(model_options.kernel_options(moe, args.linear_backend))
     return kwargs
 
 
 def generation_kernels(args):
     """Generation-only packs have no explicit baseline/variant switch."""
-    if args.hy4_text_only and not emulation.is_quantized(args.model):
+    if (
+        args.hy4_text_only
+        and not emulation.is_quantized(args.model)
+        and not linear_transforms(read_json(args.model / "config.json"))
+    ):
         if args.mxfp8_linear_qdq or args.moe_backend != "auto" or args.linear_backend != "auto":
             raise ValueError("do not request candidate kernels for text-only BF16 generation")
         return reference_options(args)
@@ -97,7 +137,7 @@ def generation_kernels(args):
 
 def check_architecture(config):
     """A HY4 model name is not proof that a build supports its exact architecture."""
-    architectures = config.get("architectures") or []
+    architectures = hy4.runtime_architectures(original_config(config))
     if not any(arch.lower().startswith(("hyv4", "hy4")) for arch in architectures):
         return
     from vllm import ModelRegistry
@@ -109,7 +149,32 @@ def check_architecture(config):
         )
 
 
+def _install_transforms(llm, model, options):
+    config = read_json(Path(model) / "config.json")
+    online = linear_transforms(config)
+    if not online:
+        return None
+    if not options.get("enforce_eager"):
+        raise ValueError("online activation transforms require eager execution")
+    expected = hy4.runtime_architectures(original_config(config))
+    if options.get("hf_overrides", {}).get("architectures") != expected:
+        raise ValueError("online activation transforms require the original architecture")
+    targets = online["targets"]
+    counts = llm.collective_rpc(
+        "autoquant_install_transforms", args=(str(model), targets, online["model_name"])
+    )
+    if (
+        not counts
+        or len(counts) != options["tensor_parallel_size"]
+        or any(type(n) is not int or n != len(targets) for n in counts)
+    ):
+        raise ValueError(f"expected {len(targets)} online transforms per TP rank, got {counts}")
+    return counts
+
+
 def observe(llm, model, options, *, linear_qdq, ablation=None):
+    # Compensation must precede activation rounding on the same Linear.
+    counts = _install_transforms(llm, model, options)
     hy4 = None
     if options.get("language_model_only"):
         hy4 = llm.collective_rpc("autoquant_hy4_text_profile")
@@ -126,6 +191,8 @@ def observe(llm, model, options, *, linear_qdq, ablation=None):
             llm, options["tensor_parallel_size"], quantized=emulation.is_quantized(model)
         )
         for rank, worker in enumerate(actual["workers"]):
+            if counts:
+                worker["linear_transforms"] = counts[rank]
             if hy4 is not None:
                 worker["hy4_text"] = hy4[rank]
             if scales:

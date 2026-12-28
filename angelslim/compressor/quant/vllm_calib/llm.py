@@ -46,6 +46,7 @@ __all__ = [
     "patch_hpc_version",
     "remap_mtp_stats_to_checkpoint",
     "store_true",
+    "text_prompts",
 ]
 
 
@@ -127,6 +128,27 @@ def collector_hf_inputs(args, options):
     config = hf_config(args.model_path, overrides, trust_remote_code=trust_remote_code)
     tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=trust_remote_code)
     return config, tokenizer
+
+
+def text_prompts(args, tokenizer, *, dataset="TextDataset", num_samples=None):
+    """Pass unpadded token IDs directly to vLLM, preserving real EOS tokens."""
+    from ....data.dataloader import DataLoaderFactory
+
+    loader = DataLoaderFactory.create_data_loader(
+        data_type=dataset,
+        processor=tokenizer,
+        data_source=args.ptq_data_path,
+        max_length=args.max_length,
+        num_samples=args.num_samples if num_samples is None else num_samples,
+        shuffle=False,
+    )
+    prompts = []
+    for i, batch in enumerate(loader):
+        ids = batch["input_ids"][0][batch["attention_mask"][0].bool()].tolist()
+        if not ids:
+            raise ValueError(f"empty calibration prompt at sample {i}")
+        prompts.append({"prompt_token_ids": ids})
+    return prompts
 
 
 def check_loaded_model(llm, args):

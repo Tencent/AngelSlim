@@ -70,6 +70,7 @@ from .llm import (
     patch_hpc_version,
     remap_mtp_stats_to_checkpoint,
     store_true,
+    text_prompts,
 )
 
 DEFAULTS = {
@@ -181,22 +182,6 @@ def vlm_prompts(args, options):
     prompts, n_mm, max_images = load_rollout_prompts(args, tokenizer, cfg.image_token_id)
     print(f"[calibrate] {len(prompts)} prompts, {n_mm} multimodal")
     return prompts, (max(1, max_images) if n_mm else 0)
-
-
-def text_prompts(args, tokenizer):
-    """The angelslim TextDataset, decoded back to prompt strings."""
-    from types import SimpleNamespace
-
-    from ....engine import Engine
-
-    engine = Engine()
-    engine.series = "LLM"
-    engine.slim_model = SimpleNamespace(tokenizer=tokenizer, model=SimpleNamespace(device="cpu"))
-    data = engine.prepare_data(
-        data_path=args.ptq_data_path, max_length=args.max_length, num_samples=args.num_samples,
-        shuffle=False, inference_settings=None, use_audio_in_video=False,
-    )  # fmt: skip
-    return [tokenizer.decode(d["input_ids"][0]) for d in data]
 
 
 def build_llm(args, vlm, max_images, options):

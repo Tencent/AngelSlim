@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import torch
 import yaml
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -27,7 +27,7 @@ from evaluation import vllm_options
 from evaluation.data_utils import read_json, write_json
 from tools.autoquant import expctl
 from tools.autoquant.judger import execution, metrics, report
-from tools.autoquant.quant import calib_data, genconfig, prepare, run_ptq, splice
+from tools.autoquant.quant import genconfig, prepare, run_ptq, splice
 from tools.autoquant.quant.adapters import detect
 from tools.autoquant.track import snapshot
 
@@ -124,14 +124,13 @@ class TestCalibration(LocalRun):
         ]
         spec = write_yaml(self.run / "mix.yaml", {"picks": picks, "seed": 1})
         mixed = self.run / "mixed.jsonl"
-        self.cli(calib_data, "mix", "-c", spec, "--out", mixed)
+        self.cli(prepare, "--mix", spec, "--out", mixed)
         self.assertEqual(len({r["id"] for r in prepare.jsonl(mixed)}), 3)
-        args = ["check", "--data", mixed, "--hf", self.model, "--ctx"]
-        summary = json.loads(self.cli(calib_data, *args, 32))
+        cfg = {"dataset": {"data_path": str(mixed)}, "compression": {}}
+        summary = run_ptq.check_config(cfg, requirements=("vllm", True, False))
         self.assertEqual(summary["sources"], {"text": 2, "other": 1})
-        self.cli(calib_data, *args, 32, "--require-images", error="no row contains an image")
-        self.cli(calib_data, *args, 16, error="tokens")
-        self.cli(calib_data, "check", "--data", mixed, error="give --hf")
+        with self.assertRaisesRegex(ValueError, "no row contains an image"):
+            run_ptq.check_config(cfg, require_images=True, requirements=("vllm", True, False))
 
     def test_local_hf_dataset_chunking_and_image_guard(self):
         from datasets import Dataset
@@ -139,12 +138,18 @@ class TestCalibration(LocalRun):
         source = self.run / "local-dataset"
         Dataset.from_dict({"text": ["a b " * 17]}).save_to_disk(str(source))
         self.prepare("--dataset", source, "--mode", "chunked", "--ctx", 24)
-        summary = calib_data.check(self.rows, self.model, 24)
-        self.assertEqual((summary["rows"], summary["max_tokens"]), (2, 17))
-        bad = {"applied_message": "a b " * 10, "images": ["no-pad.png"]}
+        chunks = list(prepare.jsonl(self.rows))
+        self.assertEqual(len(chunks), 2)
+        bad = {"applied_message": "a b " * 10, "images": ["../outside.png"]}
         self.rows.write_text(json.dumps(bad))
+        cfg = {"dataset": {"data_path": str(self.rows)}, "compression": {}}
         self.assertRaisesRegex(
-            ValueError, "image pads", calib_data.check, self.rows, self.model, 24
+            ValueError,
+            "local filename",
+            run_ptq.check_config,
+            cfg,
+            False,
+            ("vllm", True, False),
         )
 
 
@@ -219,9 +224,8 @@ class TestAutoquantProducer(LocalRun):
         write_yaml(path, cfg)
         before = path.read_bytes()
         parsed, info = run_ptq.preflight(path, False)
-        self.assertEqual(
-            json.loads(self.cli(calib_data, "check", "-c", path)), info["inputs"]["data"]
-        )
+        self.assertEqual(info["inputs"]["data"]["rows"], 1)
+        self.assertTrue(info["inputs"]["data"]["sha256"])
         groups = parsed.compression_config.quantization.config_groups
         self.assertEqual(groups["attention"]["algorithm"], "rtn")
         self.assertEqual(info["variant"], "control")
@@ -343,6 +347,61 @@ class TestAutoquantProducer(LocalRun):
             splice.splice(
                 base, donor, "3", root / "other", max_fallback_layers=1, run_dir=self.run
             )
+
+    def test_splice_distinguishes_block_and_mx_scales(self):
+        template = Path("configs/qwen3/ptq/mixed/qwen3_moe_mxfp8_nvfp4_gptq.yaml")
+        cfg = yaml.safe_load(template.read_text())
+        quant = cfg["compression"]["quantization"]
+        quant["algorithm"] = "rtn"
+        quant["config_groups"]["routed"].update(format="fp8_block", block_size=[32, 32])
+        self.base["template"] = write_yaml(self.run / "base.yaml", cfg).name
+        configs = self.write_configs(donor={"fallback_layers": [2]})
+        for name in ("anchor", "donor"):
+            run_ptq.produce(*run_ptq.preflight(configs / f"{name}.yaml", False), self.run)
+        root = self.run / "checkpoints"
+        base, donor, out = (root / name / "out" for name in ("anchor", "donor", "spliced"))
+        splice.splice(base, donor, "2", out, max_fallback_layers=1, run_dir=self.run)
+        config, _, formats = splice.inspect_checkpoint(out)
+        self.assertEqual((formats[1], formats[2]), ("fp8_block", "mxfp8"))
+        groups = config["quantization_config"]["config_groups"]
+        mx = next(g for g in groups.values() if g["format"] == "mxfp8-quantized")
+        block = next(g for g in groups.values() if g["format"] == "float-quantized")
+        block.update(format=mx["format"], weights=mx["weights"])
+        write_json(out / "config.json", config)
+        with self.assertRaisesRegex(ValueError, "scale encoding"):
+            splice.inspect_checkpoint(out)
+
+    def test_splice_mixed_shard_preserves_unselected_tensors(self):
+        donor = {"fallback_layers": [2], "groups": {"attention": {"skip_layers": [2]}}}
+        configs = self.write_configs(donor=donor)
+        with patch.object(run_ptq, "collect", self.collect):
+            for name in ("anchor", "donor"):
+                run_ptq.produce(*run_ptq.preflight(configs / f"{name}.yaml", False), self.run)
+        root = self.run / "checkpoints"
+        base, source = root / "anchor/out", root / "donor/out"
+        control, out = root / "control/out", root / "spliced/out"
+        shard = "layer_2.safetensors"
+        splice.splice(base, source, "none", control, run_dir=self.run)
+        self.assertTrue((control / shard).samefile(base / shard))
+        self.assertEqual(splice.inspect_checkpoint(control)[2][2], "nvfp4")
+        with self.assertRaisesRegex(ValueError, "budget"):
+            splice.splice(base, source, "2", out, max_fallback_layers=0, run_dir=self.run)
+        self.assertFalse(out.exists())
+        splice.splice(base, source, "2", out, max_fallback_layers=1, run_dir=self.run)
+        _, index, formats = splice.inspect_checkpoint(out)
+        self.assertEqual(formats[2], "mxfp8")
+        self.assertTrue((out / "layer_1.safetensors").samefile(base / "layer_1.safetensors"))
+        expected = {
+            k: v
+            for path in (base, source)
+            for k, v in load_file(path / shard).items()
+            if (".experts." in k) == (path == source)
+        }
+        actual = load_file(out / shard)
+        self.assertEqual(actual.keys(), expected.keys())
+        self.assertEqual(actual.keys(), {k for k, s in index.items() if s == shard})
+        for key, tensor in expected.items():
+            self.assertTrue(torch.equal(actual[key].view(torch.uint8), tensor.view(torch.uint8)))
 
 
 class TestTracking(LocalRun):
@@ -597,6 +656,130 @@ class ModelRoutes(LocalRun):
         ):
             with self.subTest(config=config), self.assertRaises(ValueError):
                 detect(config, attention(1, "o"))
+
+
+class TestWeightedHessian(LocalRun):
+    def test_weighting_signature_and_validation(self):
+        from angelslim.compressor.quant.vllm_calib.hessian_collect import (
+            hessian_weighting,
+            parse_args,
+        )
+
+        self.assertEqual(hessian_weighting({"token_weight": False, "gate_weight": False}), {})
+        opts = {"gate_weight": "router", "token_weight": "margin"}
+        cfg = {"compression": {"calibrate": {"max_num_seqs": 1, "args": opts}}}
+        argv = ["-c", str(write_yaml(self.run / "calib.yaml", cfg))]
+        args = parse_args(argv + "--model-path m --data-path d --hessian-dir h".split())
+        self.assertEqual(args.weighting, hessian_weighting(opts, max_num_seqs=1))
+        self.assertNotEqual(args.weighting, hessian_weighting(dict(opts, gate_weight_power=2)))
+        self.assertNotEqual(
+            args.weighting, hessian_weighting(dict(opts, token_weight_temperature=2))
+        )
+        self.assertRaisesRegex(ValueError, "max_num_seqs", hessian_weighting, opts, 2)
+        for key, value in (
+            ("enable_prefix_caching", True),
+            ("gate_weight", True),
+            ("gate_weight_power", float("nan")),
+            ("token_weight_num_logprobs", 1),
+            ("token_weight_window", False),
+            ("token_weight_floor", 1.1),
+            ("token_weight_temperature", 0),
+        ):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                hessian_weighting({**opts, key: value})
+
+    def test_scores_and_chunked_linear(self):
+        import math
+
+        from angelslim.compressor.quant.vllm_calib import (
+            hessian,
+            hessian_collect,
+            token_weights,
+        )
+
+        row = {i: SimpleNamespace(logprob=math.log(p)) for i, p in enumerate([0.1, 0.5, 0.25])}
+        rows = [None, row, {1: row[1], 2: row[1]}]
+        fisher = token_weights.prompt_scores(rows, 4, "fisher", 2)
+        self.assertAlmostEqual(fisher[0].item(), 1 - 0.5**2 - 0.25**2 - 2 * 0.125**2)
+        entropy = token_weights.prompt_scores(rows, 4, "entropy", 2)
+        for mode, sign in (("entropy", -1), ("high_entropy", 1)):
+            (weights,) = token_weights.weights_from_scores([entropy], mode)
+            self.assertGreater(sign * (weights[0] - weights[1]), 0)
+
+        args = hessian_collect.parse_args(
+            "--model-path m --data-path d --hessian-dir h --batch-size 1 --token-weight margin "
+            "--token-weight-num-logprobs 2 --token-weight-floor 0 --token-weight-window 2".split()
+        )
+        prompt = {"prompt_token_ids": [1, 2, 3]}
+        output = SimpleNamespace(**prompt, prompt_logprobs=rows)
+        llm = SimpleNamespace(generate=lambda prompts, params: [output])
+        with patch.dict(sys.modules, vllm=SimpleNamespace(SamplingParams=SimpleNamespace)):
+            col = hessian.HessianCollector()
+            table = hessian_collect.run_token_weight_pass(
+                llm, [prompt], args, SimpleNamespace(vocab_size=4)
+            )
+        expected = torch.tensor([6 / 7, 8 / 7, 1])
+        torch.testing.assert_close(table.weights[0], expected)
+        col.token_weights = table
+        ids = torch.tensor(prompt["prompt_token_ids"])
+        for part in (slice(0, 1), slice(1, 3)):
+            table(None, (ids[part], torch.arange(3)[part]), {})
+            col.observe("o_proj", ids[part, None].float(), False)
+            table.clear(None, (), None)
+        table.check_complete()
+        self.assertIsNone(table.current)
+        self.assertEqual(col.counts["o_proj"], 3)
+        torch.testing.assert_close(col.H["o_proj"].squeeze(), (expected * ids.square()).mean())
+        table(None, (), {"positions": torch.tensor([3])})
+        routes = col.moe_row_weights(torch.tensor([[0, 1]]), None)
+        torch.testing.assert_close(routes, torch.tensor([[0.5, 0.5]]))
+        with self.assertRaisesRegex(ValueError, "reordered"):
+            token_weights.TokenWeights([ids], [expected])(None, (ids.flip(0), torch.arange(3)), {})
+
+    @patch.dict(environ, VLLM_COLLECT_HESSIAN="1", VLLM_HESSIAN_GATE_WEIGHT="router")
+    def test_moe_gate_token_product_stride_and_rank_floor(self):
+        from angelslim.compressor.quant.vllm_calib import hessian, hooks
+        from angelslim.compressor.quant.vllm_calib.token_weights import TokenWeights
+
+        with patch.dict(sys.modules, vllm=None):
+            col = hessian.HessianCollector()
+        token = torch.tensor([0.5, 1.5, 1.0])
+        col.token_weights = TokenWeights([torch.arange(3)], [token])
+        col.token_weights(None, (), {"positions": torch.arange(3)})
+        col.gate_power = 2
+        ids = torch.tensor([[0, 1], [0, 1], [1, 0]])
+        gates = torch.tensor([[0.75, 0.25], [0.5, 0.5], [0.0, 0.0]])
+        w1 = torch.empty(2, 1)
+        x = torch.arange(1, 7, dtype=torch.float32)[:, None]
+        triton = SimpleNamespace(moe_kernel_quantize_input=lambda a: (a, None))
+
+        def apply(*args, **kwargs):
+            col.row_stride = 2
+            triton.moe_kernel_quantize_input(x)
+
+        triton.TritonExperts = type("TritonExperts", (), {"apply": apply})
+        linear = {"vllm.model_executor.layers.linear": SimpleNamespace(LinearBase=nn.Linear)}
+        modules = {"experts": SimpleNamespace(w13_weight=w1)}
+        with (
+            patch.dict(sys.modules, linear),
+            patch.object(hessian, "get_collector", return_value=col),
+            patch.object(hooks, "_triton_module", return_value=triton),
+            patch.multiple(hooks, _installed=False, _observers=[], _scale_observers=[]),
+            patch.object(hooks, "find_moe_layers", return_value=modules),
+        ):
+            hessian.setup_hessian_hooks(nn.Module())
+            triton.TritonExperts().apply(None, x[::2], w1, None, gates, ids, None, -1)
+            with self.assertRaisesRegex(ValueError, "topk_weights"):
+                triton.TritonExperts().apply(None, x[::2], w1, None, gates[:, :1], ids, None, -1)
+        down = "experts.down_proj"
+        torch.testing.assert_close(col.H[down].flatten(), torch.tensor([6.0, 25.0]))
+        self.assertEqual(col.moe_stats[down], {"min": 1.0, "max": 6.0})
+        self.assertEqual(col.counts[down], [2, 1])
+        shared = col.H["experts.gate_up_proj"].squeeze()
+        torch.testing.assert_close(shared, (token * x[::2, 0].square()).mean())
+        meta = col.dump(self.run)
+        self.assertEqual(meta["groups"][down]["tokens"], 2)
+        self.assertNotIn("experts.1.down_proj", meta["modules"])
 
 
 if __name__ == "__main__":
