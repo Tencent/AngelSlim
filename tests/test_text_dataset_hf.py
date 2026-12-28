@@ -55,6 +55,24 @@ def test_sample_limit_counts_packed_blocks(load_text_dataset, num_samples, expec
     assert all(item["input_ids"].shape == (1, 2048) for item in dataset)
 
 
+def test_sample_limit_stops_at_the_last_required_row(monkeypatch):
+    def rows():
+        yield {"text": "first"}
+        yield {"text": "second"}
+        raise AssertionError("read beyond the requested packed blocks")
+
+    def tokenize(text):
+        ids = [1] * 1000 if text == "first" else [2] * 4000
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    monkeypatch.setattr(text_dataset, "load_dataset", lambda *args: {"train": rows()})
+    dataset = text_dataset.TextDataset("offline-text-dataset", tokenize, num_samples=2)
+
+    assert len(dataset) == 2
+    assert dataset[0]["input_ids"].tolist() == [[1] * 1000 + [2] * 1048]
+    assert dataset[1]["input_ids"].tolist() == [[2] * 2048]
+
+
 def test_short_tail_after_full_blocks_is_still_dropped(load_text_dataset):
     dataset = load_text_dataset(["a " * 2048, "b b"])
 
