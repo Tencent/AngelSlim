@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import random
+from collections import Counter
 from typing import Dict, List, Optional
 
 import tqdm
@@ -192,25 +193,52 @@ def save_conversation(output_path: str, conversation: List[Dict]) -> None:
         logger.error(f"Failed to save conversation: {e}")
 
 
-def count_existing_lines(file_path: str) -> int:
+def repair_last_line(file_path: str) -> None:
     """
-    Count existing lines in output file.
+    End the output file with a complete line, so that new rows can be appended.
+
+    A run that stopped during a write leaves a last line without a line end.
+
+    Args:
+        file_path: Path to output file
+    """
+    if not os.path.exists(file_path):
+        return
+
+    with open(file_path, "rb+") as f:
+        end = sum(len(line) for line in f if line.endswith(b"\n"))
+        f.seek(end)
+        last_line = f.read()
+        if not last_line:
+            return
+        try:
+            json.loads(last_line)
+            f.write(b"\n")
+        except ValueError:
+            f.truncate(end)
+
+
+def count_saved_ids(file_path: str) -> Counter:
+    """
+    Count the conversation ids in the output file.
 
     Args:
         file_path: Path to output file
 
     Returns:
-        Number of existing lines
+        Number of saved conversations for each id
     """
+    saved_ids = Counter()
     if not os.path.exists(file_path):
-        return 0
+        return saved_ids
 
-    try:
-        with open(file_path, "r", encoding="utf-8") as f:
-            return len(f.readlines())
-    except Exception as e:
-        logger.error(f"Failed to count existing lines: {e}")
-        return 0
+    with open(file_path, "rb") as f:
+        for line in f:
+            try:
+                saved_ids[json.loads(line)["id"]] += 1
+            except (ValueError, KeyError, TypeError) as e:
+                logger.warning(f"Skipping unreadable line in {file_path}: {e}")
+    return saved_ids
 
 
 def get_random_temperature() -> float:
@@ -258,20 +286,24 @@ def data_generation_work_flow(args):
 
         # Process data with thread pool
         # Check for existing progress
-        start_idx = count_existing_lines(output_path)
-        if start_idx > 0:
-            logger.info(f"Resuming from index {start_idx}")
-        logger.info(
-            f"Processing {len(current_dataset) - start_idx} "
-            f"samples with {args.num_threads} threads"
-        )
+        # Rows are saved as they complete and a row can fail, so the file does not
+        # hold the first rows of the shard in order.
+        repair_last_line(output_path)
+        saved_ids = count_saved_ids(output_path)
+        pending = []
+        for row_idx, row_id in enumerate(current_dataset["id"]):
+            if saved_ids[row_id] > 0:
+                saved_ids[row_id] -= 1
+            else:
+                pending.append(row_idx)
+        if len(pending) < len(current_dataset):
+            logger.info(f"Resuming with {len(current_dataset) - len(pending)} saved samples")
+        logger.info(f"Processing {len(pending)} samples with {args.num_threads} threads")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.num_threads) as executor:
             futures = []
 
-            for idx, row in enumerate(
-                current_dataset.select(range(start_idx, len(current_dataset)))
-            ):
+            for idx, row in enumerate(current_dataset.select(pending)):
                 future = executor.submit(
                     generator.generate_conversation,
                     row["conversations"],
