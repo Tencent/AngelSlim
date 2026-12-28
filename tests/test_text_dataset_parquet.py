@@ -24,19 +24,22 @@ from angelslim.data.text_dataset import TextDataset
 
 
 @pytest.fixture
-def load_parquet(tmp_path):
+def processor():
     vocab = {"[UNK]": 0, "[EOS]": 1, "a": 2, "b": 3}
     tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="[UNK]"))
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     # Many causal LM tokenizers reuse EOS as the padding token.
-    processor = PreTrainedTokenizerFast(
+    return PreTrainedTokenizerFast(
         tokenizer_object=tokenizer, unk_token="[UNK]", eos_token="[EOS]", pad_token="[EOS]"
     )
 
-    def load(columns, max_length=6):
+
+@pytest.fixture
+def load_parquet(tmp_path, processor):
+    def load(columns, max_length=6, num_samples=-1):
         path = tmp_path / "data.parquet"
         pq.write_table(pa.table(columns), path)
-        return TextDataset(str(path), processor, max_length=max_length)
+        return TextDataset(str(path), processor, max_length=max_length, num_samples=num_samples)
 
     return load
 
@@ -58,6 +61,25 @@ def test_full_length_row_keeps_every_label(load_parquet):
 def test_row_without_tokens_is_skipped(load_parquet):
     dataset = load_parquet({"text": ["", "a b"]})
 
+    assert len(dataset) == 1
+    assert dataset[0]["labels"].tolist() == [[2, 3, -100, -100, -100, -100]]
+
+
+def test_parquet_limit_counts_rows_with_targets(load_parquet):
+    dataset = load_parquet({"text": ["", "a b", "b a"]}, num_samples=1)
+    assert len(dataset) == 1
+    assert dataset[0]["labels"].tolist() == [[2, 3, -100, -100, -100, -100]]
+
+
+def test_applied_message_skips_padding_only_rows(tmp_path, processor):
+    import json
+
+    path = tmp_path / "chat.jsonl"
+    path.write_text(
+        "".join(json.dumps({"applied_message": text}) + "\n" for text in ("", "a b", "b a")),
+        encoding="utf-8",
+    )
+    dataset = TextDataset(str(path), processor, max_length=6, num_samples=1)
     assert len(dataset) == 1
     assert dataset[0]["labels"].tolist() == [[2, 3, -100, -100, -100, -100]]
 
