@@ -139,7 +139,9 @@ class MultiModalDataset(BaseDataset):
         # adapt to hunyuan_vl
         if self.model_name in ["HunyuanVL"]:
             for message in messages:
-                if message["role"] in ("assistant", "system") and isinstance(message["content"], list):
+                if message["role"] in ("assistant", "system") and isinstance(
+                    message["content"], list
+                ):
                     message["content"] = message["content"][0]["text"]
 
         # extract tools if exist
