@@ -151,6 +151,8 @@ class TextDataset(BaseDataset):
                         max_length=self.max_length,
                         truncation=True,
                         padding="max_length",
+                        # The chat template has already added the special tokens.
+                        add_special_tokens=False,
                     )
                     input_ids = model_inputs["input_ids"]
                     attention_mask = model_inputs["attention_mask"]
@@ -254,6 +256,7 @@ class TextDataset(BaseDataset):
                     max_length=self.max_length,
                     truncation=True,
                     padding="max_length",
+                    add_special_tokens=False,
                 )
 
                 # Build labels: HF CausalLM shifts labels internally, so

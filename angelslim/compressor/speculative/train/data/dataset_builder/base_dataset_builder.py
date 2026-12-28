@@ -234,6 +234,8 @@ class OnlineDatasetBuilder(DatasetBuilder):
                     max_length=self.max_length,
                     truncation=True,
                     padding=False,
+                    # The chat template has already added the special tokens.
+                    add_special_tokens=False,
                 )
                 input_ids = encoding.input_ids
                 offsets = encoding.offset_mapping
@@ -246,6 +248,8 @@ class OnlineDatasetBuilder(DatasetBuilder):
                     max_length=self.max_length,
                     truncation=True,
                     padding=False,
+                    # The chat template has already added the special tokens.
+                    add_special_tokens=False,
                 )
                 input_ids = torch.tensor(encoding.input_ids)
                 # Create loss mask without offsets (alternative implementation needed)
@@ -278,21 +282,27 @@ class OnlineDatasetBuilder(DatasetBuilder):
             # Handle single-turn conversations
             parts = turns[0].split(self.assistant_header)
             instruction_part = parts[0] + self.assistant_header
-            instruction_len = len(self.tokenizer(instruction_part).input_ids)
+            instruction_len = len(
+                self.tokenizer(instruction_part, add_special_tokens=False).input_ids
+            )
             loss_mask[:instruction_len] = 0
         else:
             # Handle multi-turn conversations
             cur_len = 0
-            user_header_len = len((self.tokenizer(self.user_header)).input_ids)
+            user_header_len = len(
+                self.tokenizer(self.user_header, add_special_tokens=False).input_ids
+            )
 
             for _, turn in enumerate(turns):
                 parts = turn.split(self.assistant_header)
                 instruction_part = parts[0] + self.assistant_header
 
-                instruction_len = len(self.tokenizer(instruction_part).input_ids)
+                instruction_len = len(
+                    self.tokenizer(instruction_part, add_special_tokens=False).input_ids
+                )
                 loss_mask[cur_len : cur_len + instruction_len] = 0
 
-                turn_len = len(self.tokenizer(turn).input_ids)
+                turn_len = len(self.tokenizer(turn, add_special_tokens=False).input_ids)
                 cur_len += turn_len
                 cur_len += user_header_len
 
