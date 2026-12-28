@@ -128,6 +128,8 @@ class MultiModalDataset(BaseDataset):
             messages = data["messages"]
             for message in messages:
                 if message["role"] == "user":
+                    if isinstance(message["content"], str):
+                        message["content"] = [{"type": "text", "text": message["content"]}]
                     for content in message["content"]:
                         if content["type"] == "image":
                             content["image"] = os.path.join(image_dir, content["image"])
@@ -137,7 +139,7 @@ class MultiModalDataset(BaseDataset):
         # adapt to hunyuan_vl
         if self.model_name in ["HunyuanVL"]:
             for message in messages:
-                if message["role"] == "assistant" or message["role"] == "system":
+                if message["role"] in ("assistant", "system") and isinstance(message["content"], list):
                     message["content"] = message["content"][0]["text"]
 
         # extract tools if exist
