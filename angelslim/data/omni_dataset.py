@@ -59,11 +59,11 @@ class OmniDataset(BaseDataset):
                 audio_path = None
                 image_path = None
 
-                if "video_path" in data:
+                if data.get("video_path") not in (None, ""):
                     video_path = os.path.normpath(os.path.join(data_dir, data["video_path"]))
-                if "audio_path" in data:
+                if data.get("audio_path") not in (None, ""):
                     audio_path = os.path.normpath(os.path.join(data_dir, data["audio_path"]))
-                if "image_path" in data:
+                if data.get("image_path") not in (None, ""):
                     image_path = os.path.normpath(os.path.join(data_dir, data["image_path"]))
 
                 ms = data.get("messages")
