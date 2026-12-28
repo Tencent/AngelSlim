@@ -535,6 +535,24 @@ def _convert_ignored_layers_for_deepseek_v3(ignored_layers, model_config):
     return converted
 
 
+def collect_weight_index(processes, safetensor_files, return_dict):
+    """Join every worker and reject incomplete conversions before writing metadata."""
+    for p in processes:
+        p.join()
+
+    failed = {i: p.exitcode for i, p in enumerate(processes) if p.exitcode != 0}
+    missing = sorted(set(safetensor_files).difference(return_dict.keys()))
+    if failed or missing:
+        raise RuntimeError(
+            f"Weight conversion incomplete. Worker exit codes: {failed}. Missing shards: {missing}"
+        )
+
+    index = {}
+    for result in return_dict.values():
+        index.update(result)
+    return index
+
+
 def mixed_weight_quantize(
     input_path,
     output_path,
@@ -627,13 +645,7 @@ def mixed_weight_quantize(
         p.start()
         processes.append(p)
     print_info(f"All {num_workers} workers spawned in {time.time() - t_spawn_start:.1f}s")
-    for p in processes:
-        p.join()
-
-    # Merge weight index
-    index = {}
-    for result in return_dict.values():
-        index.update(result)
+    index = collect_weight_index(processes, safetensor_files, return_dict)
     with open(os.path.join(output_path, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {}, "weight_map": index}, f, indent=2)
 
@@ -841,13 +853,7 @@ def fp8_blockwise_quantize(
         )
         p.start()
         processes.append(p)
-    for p in processes:
-        p.join()
-
-    # Merge weight index
-    index = {}
-    for result in return_dict.values():
-        index.update(result)
+    index = collect_weight_index(processes, safetensor_files, return_dict)
     with open(os.path.join(output_path, "model.safetensors.index.json"), "w") as f:
         json.dump({"metadata": {}, "weight_map": index}, f, indent=2)
 
