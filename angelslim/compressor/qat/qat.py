@@ -25,6 +25,7 @@ from ...utils import (
     save_via_model_save_func,
     set_op_by_name,
 )
+from ...utils.zero3_io import _broadcast_flag, _dist_active, _raise_rank0_error, _rank
 from ..compressor_factory import CompressorFactory
 from ..quant.modules.helper_layer import QDQModule
 from ..quant.modules.mxfp4 import MXFP4_GROUP_SIZE, mxfp4_quantize_pack
@@ -39,6 +40,53 @@ from .plugins.plugin_manager import PluginManager
 from .trainers.trainer_factory import TrainerFactory
 
 __all__ = ["QAT"]
+
+
+def _qualify_key(prefix: str, suffix: str) -> str:
+    return f"{prefix}.{suffix}" if prefix else suffix
+
+
+def _resolve_fake_save_path(save_path: str) -> str:
+    """Build ``<prefix>_fake_quant_model.pt`` across POSIX and Windows paths."""
+    raw_path = os.fspath(save_path)
+    if not raw_path or not raw_path.strip():
+        raise ValueError("save_path must be a non-empty path")
+    norm_path = os.path.normpath(raw_path)
+    parent, stem = os.path.split(norm_path)
+    if stem in ("", ".", ".."):
+        return os.path.join(norm_path, "_fake_quant_model.pt")
+    filename = f"{stem}_fake_quant_model.pt"
+    return os.path.join(parent, filename) if parent else filename
+
+
+def _model_device(model):
+    param = next(model.parameters(), None) if hasattr(model, "parameters") else None
+    return param.device if param is not None else None
+
+
+def _propagate_rank0_error(error, context: str, fallback_device=None) -> None:
+    """Broadcast rank-0 success/failure and raise consistently on all ranks."""
+    if not _dist_active():
+        if error is not None:
+            raise error
+        return
+    io_ok = _broadcast_flag(error is None, fallback_device)
+    if not io_ok:
+        _raise_rank0_error(error, context)
+
+
+def _run_rank0_io(action, context: str, fallback_device=None) -> None:
+    """Execute ``action()`` on rank 0 and propagate any failure across all ranks."""
+    dist_active = _dist_active()
+    io_error = None
+    if _rank() == 0:
+        try:
+            action()
+        except BaseException as exc:  # noqa: B036
+            if not dist_active:
+                raise
+            io_error = exc
+    _propagate_rank0_error(io_error, context, fallback_device)
 
 
 def _qdq_weight_scale(weight_quantizer, scale):
@@ -74,6 +122,7 @@ class QAT:
         # avoid keeping a full CPU copy of every layer's QDQModule on every
         # rank.
         self._rank0_state_dict = None
+        self._rank0_kv_scales = None
         self._init_plugins()
         self._init_trainer()
 
@@ -168,16 +217,116 @@ class QAT:
             )
 
     @staticmethod
-    def _validate_focus_scale(name, tensor, *, positive=True):
+    def _validate_focus_scale(name, tensor, *, positive=True, scalar=False):
+        if not isinstance(tensor, torch.Tensor):
+            raise ValueError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+        if tensor.numel() == 0:
+            raise ValueError(f"{name} must be non-empty")
         value = tensor.detach().float()
+        if scalar and value.numel() != 1:
+            raise ValueError(f"{name} must be scalar, got shape {tuple(tensor.shape)}")
         if not torch.isfinite(value).all():
             raise ValueError(f"{name} must contain only finite values")
         if positive and not (value > 0).all():
             raise ValueError(f"{name} must contain only positive values")
 
+    @staticmethod
+    def _validate_focus_layer_shapes(
+        name,
+        weight,
+        max_scale,
+        group_size,
+        *,
+        quant_max_scale=None,
+        num_sub=None,
+    ):
+        if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size <= 0:
+            raise ValueError(f"{name}: group_size must be a positive int, got {group_size!r}")
+        if (
+            weight.ndim != 2
+            or weight.shape[0] == 0
+            or weight.shape[1] == 0
+            or weight.shape[-1] % group_size
+        ):
+            raise ValueError(
+                f"{name}.weight must be non-empty 2D with width divisible by "
+                f"{group_size}, got {tuple(weight.shape)}"
+            )
+        if not torch.isfinite(weight.detach().float()).all():
+            raise ValueError(f"{name}.weight must contain only finite values")
+        expected_blocks = weight.shape[0] * (weight.shape[1] // group_size)
+        if max_scale.numel() != expected_blocks:
+            raise ValueError(
+                f"{name}.max_scale has {max_scale.numel()} elements, expected {expected_blocks}"
+            )
+        if quant_max_scale is not None:
+            resolved_num_sub = num_sub
+            if resolved_num_sub is None:
+                if quant_max_scale.numel() % expected_blocks:
+                    raise ValueError(
+                        f"Cannot infer num_sub from {name}.quant_max_scale shape "
+                        f"{tuple(quant_max_scale.shape)}"
+                    )
+                resolved_num_sub = quant_max_scale.numel() // expected_blocks
+            elif isinstance(resolved_num_sub, bool) or not isinstance(resolved_num_sub, int):
+                raise ValueError(
+                    f"{name}: num_sub must be an int or None, got {resolved_num_sub!r}"
+                )
+            if resolved_num_sub <= 0 or group_size % resolved_num_sub:
+                raise ValueError(
+                    f"{name}: group_size ({group_size}) must be divisible by "
+                    f"num_sub ({resolved_num_sub})"
+                )
+            expected_sub = expected_blocks * resolved_num_sub
+            if quant_max_scale.numel() != expected_sub:
+                raise ValueError(
+                    f"{name}.quant_max_scale has {quant_max_scale.numel()} elements, "
+                    f"expected {expected_sub}"
+                )
+
+    def _collect_unconsumed_state(self, consumed_prefixes, rank, rank0_error=None):
+        """Gather parameters and persistent buffers outside ``consumed_prefixes``."""
+        dist_active = _dist_active()
+        for pname, param in self.quant_model.model.named_parameters():
+            if any(prefix == "" or pname.startswith(prefix + ".") for prefix in consumed_prefixes):
+                continue
+            with gathered_param_if_zero3(param):
+                if rank == 0 and rank0_error is None:
+                    try:
+                        self._rank0_state_dict[pname] = param.detach().cpu().clone()
+                    except BaseException as exc:  # noqa: B036
+                        if not dist_active:
+                            raise
+                        rank0_error = exc
+                        self._rank0_state_dict.clear()
+
+        if rank == 0 and rank0_error is None:
+            try:
+                for module_name, module in self.quant_model.model.named_modules():
+                    if any(
+                        prefix == ""
+                        or module_name == prefix
+                        or module_name.startswith(prefix + ".")
+                        for prefix in consumed_prefixes
+                    ):
+                        continue
+                    for buffer_name, buffer in module.named_buffers(recurse=False):
+                        if buffer is None or buffer_name in module._non_persistent_buffers_set:
+                            continue
+                        full_key = _qualify_key(module_name, buffer_name)
+                        if full_key not in self._rank0_state_dict:
+                            self._rank0_state_dict[full_key] = buffer.detach().cpu().clone()
+            except BaseException as exc:  # noqa: B036
+                if not dist_active:
+                    raise
+                rank0_error = exc
+                self._rank0_state_dict.clear()
+        return rank0_error
+
     def _convert_focus_mxfp4(self):
         """Build a rank-0 compressed-tensors MXFP4 state dict."""
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        rank = _rank()
+        dist_active = _dist_active()
         self._rank0_state_dict = {}
         quant_linear_modules = [
             (name, module)
@@ -185,6 +334,7 @@ class QAT:
             if isinstance(module, QuantLinear)
         ]
         consumed_prefixes = {name for name, _ in quant_linear_modules}
+        rank0_error = None
 
         print_info(
             f"[rank{rank}] Start FOCUS MXFP4 real convert: "
@@ -205,54 +355,47 @@ class QAT:
                 else None
             )
             bias = self._sym_gather_clone(getattr(module, "bias", None))
-            self._validate_focus_scale(f"{name}.max_scale", max_scale)
-            if quant_max_scale is not None:
-                self._validate_focus_scale(
-                    f"{name}.quant_max_scale", quant_max_scale, positive=False
-                )
-            if weight.ndim != 2 or weight.shape[-1] % quantizer.group_size:
-                raise ValueError(
-                    f"{name}.weight must be 2D with width divisible by "
-                    f"{quantizer.group_size}, got {tuple(weight.shape)}"
-                )
-            if rank != 0:
-                del weight, max_scale, quant_max_scale, bias
-                continue
+            if rank == 0 and rank0_error is None:
+                try:
+                    self._validate_focus_scale(f"{name}.max_scale", max_scale)
+                    if quant_max_scale is not None:
+                        self._validate_focus_scale(
+                            f"{name}.quant_max_scale", quant_max_scale, positive=False
+                        )
+                    self._validate_focus_layer_shapes(
+                        name,
+                        weight,
+                        max_scale,
+                        quantizer.group_size,
+                        quant_max_scale=quant_max_scale,
+                        num_sub=quantizer.num_sub,
+                    )
+                    packed, encoded_scale = mxfp4_quantize_pack(
+                        weight,
+                        max_scale,
+                        group_size=quantizer.group_size,
+                        quant_max_scale=quant_max_scale,
+                        num_sub=quantizer.num_sub,
+                    )
+                    self._rank0_state_dict[_qualify_key(name, "weight_packed")] = packed
+                    self._rank0_state_dict[_qualify_key(name, "weight_scale")] = encoded_scale
+                    if bias is not None:
+                        self._rank0_state_dict[_qualify_key(name, "bias")] = bias
+                except BaseException as exc:  # noqa: B036
+                    if not dist_active:
+                        raise
+                    rank0_error = exc
+                    self._rank0_state_dict.clear()
+            del weight, max_scale, quant_max_scale, bias
 
-            packed, encoded_scale = mxfp4_quantize_pack(
-                weight,
-                max_scale,
-                group_size=quantizer.group_size,
-                quant_max_scale=quant_max_scale,
-                num_sub=quantizer.num_sub,
-            )
-            self._rank0_state_dict[f"{name}.weight_packed"] = packed
-            self._rank0_state_dict[f"{name}.weight_scale"] = encoded_scale
-            if bias is not None:
-                self._rank0_state_dict[f"{name}.bias"] = bias
-            del weight, max_scale, quant_max_scale, bias, packed, encoded_scale
-
-        # Gather parameters outside QuantLinear (embedding, norms, lm_head, ...).
-        for pname, param in self.quant_model.model.named_parameters():
-            if any(pname.startswith(prefix + ".") for prefix in consumed_prefixes):
-                continue
-            with gathered_param_if_zero3(param):
-                if rank == 0:
-                    self._rank0_state_dict[pname] = param.detach().cpu().clone()
-
+        # Gather parameters and persistent buffers outside QuantLinear.
+        rank0_error = self._collect_unconsumed_state(consumed_prefixes, rank, rank0_error)
+        _propagate_rank0_error(
+            rank0_error,
+            "converting FOCUS MXFP4 checkpoint",
+            fallback_device=_model_device(self.quant_model.model),
+        )
         if rank == 0:
-            for module_name, module in self.quant_model.model.named_modules():
-                if any(
-                    module_name == prefix or module_name.startswith(prefix + ".")
-                    for prefix in consumed_prefixes
-                ):
-                    continue
-                for buffer_name, buffer in module.named_buffers(recurse=False):
-                    if buffer is None or buffer_name in module._non_persistent_buffers_set:
-                        continue
-                    full_key = f"{module_name}.{buffer_name}" if module_name else buffer_name
-                    if full_key not in self._rank0_state_dict:
-                        self._rank0_state_dict[full_key] = buffer.detach().cpu().clone()
             print_info(
                 "[FOCUS MXFP4] convert done: rank0 state_dict has "
                 f"{len(self._rank0_state_dict)} tensors."
@@ -260,7 +403,8 @@ class QAT:
 
     def _convert_focus_nvfp4(self):
         """Build a rank-0 compressed-tensors NVFP4 state dict."""
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        rank = _rank()
+        dist_active = _dist_active()
         self._rank0_state_dict = {}
         quant_linear_modules = [
             (name, module)
@@ -268,6 +412,7 @@ class QAT:
             if isinstance(module, QuantLinear)
         ]
         consumed_prefixes = {name for name, _ in quant_linear_modules}
+        rank0_error = None
 
         print_info(
             f"[rank{rank}] Start FOCUS NVFP4 real convert: "
@@ -300,85 +445,69 @@ class QAT:
                 else None
             )
             bias = self._sym_gather_clone(getattr(module, "bias", None))
-            self._validate_focus_scale(f"{name}.max_scale", max_scale)
-            self._validate_focus_scale(f"{name}.weight_scale_2", weight_scale_2)
-            self._validate_focus_scale(f"{name}.input_scale_2", input_scale_2)
-            if quant_max_scale is not None:
-                self._validate_focus_scale(
-                    f"{name}.quant_max_scale", quant_max_scale, positive=False
-                )
-            if weight.ndim != 2 or weight.shape[-1] % quantizer.group_size:
-                raise ValueError(
-                    f"{name}.weight must be 2D with width divisible by "
-                    f"{quantizer.group_size}, got {tuple(weight.shape)}"
-                )
-            if rank != 0:
-                del (
-                    weight,
-                    max_scale,
-                    weight_scale_2,
-                    input_scale_2,
-                    quant_max_scale,
-                    bias,
-                )
-                continue
+            if rank == 0 and rank0_error is None:
+                try:
+                    self._validate_focus_scale(f"{name}.max_scale", max_scale)
+                    self._validate_focus_scale(
+                        f"{name}.weight_scale_2", weight_scale_2, scalar=True
+                    )
+                    self._validate_focus_scale(f"{name}.input_scale_2", input_scale_2, scalar=True)
+                    if quant_max_scale is not None:
+                        self._validate_focus_scale(
+                            f"{name}.quant_max_scale", quant_max_scale, positive=False
+                        )
+                    self._validate_focus_layer_shapes(
+                        name,
+                        weight,
+                        max_scale,
+                        quantizer.group_size,
+                        quant_max_scale=quant_max_scale,
+                        num_sub=quantizer.num_sub,
+                    )
+                    packed, local_scale, weight_global_scale = nvfp4_quantize_pack(
+                        weight,
+                        max_scale,
+                        weight_scale_2,
+                        block_size=quantizer.group_size,
+                        quant_max_scale=quant_max_scale,
+                        num_sub=quantizer.num_sub,
+                    )
+                    input_scale_2_flat = input_scale_2.float().reshape(-1)
+                    self._rank0_state_dict[_qualify_key(name, "weight_packed")] = packed
+                    self._rank0_state_dict[_qualify_key(name, "weight_scale")] = local_scale
+                    self._rank0_state_dict[_qualify_key(name, "weight_global_scale")] = (
+                        weight_global_scale.float().reshape(1)
+                    )
+                    self._rank0_state_dict[_qualify_key(name, "input_global_scale")] = (
+                        1.0 / input_scale_2_flat
+                    ).reshape(1)
+                    if bias is not None:
+                        self._rank0_state_dict[_qualify_key(name, "bias")] = bias
+                except BaseException as exc:  # noqa: B036
+                    if not dist_active:
+                        raise
+                    rank0_error = exc
+                    self._rank0_state_dict.clear()
+            del weight, max_scale, weight_scale_2, input_scale_2, quant_max_scale, bias
 
-            packed, local_scale, weight_global_scale = nvfp4_quantize_pack(
-                weight,
-                max_scale,
-                weight_scale_2,
-                block_size=quantizer.group_size,
-                quant_max_scale=quant_max_scale,
-                num_sub=quantizer.num_sub,
-            )
-            input_scale_2 = input_scale_2.float().reshape(-1)
-            if (
-                input_scale_2.numel() != 1
-                or not torch.isfinite(input_scale_2).all()
-                or not (input_scale_2 > 0).all()
-            ):
-                raise ValueError(f"Invalid NVFP4 activation scale_2 for {name}: {input_scale_2}")
-            self._rank0_state_dict[f"{name}.weight_packed"] = packed
-            self._rank0_state_dict[f"{name}.weight_scale"] = local_scale
-            self._rank0_state_dict[f"{name}.weight_global_scale"] = (
-                weight_global_scale.float().reshape(1)
-            )
-            self._rank0_state_dict[f"{name}.input_global_scale"] = (1.0 / input_scale_2).reshape(1)
-            if bias is not None:
-                self._rank0_state_dict[f"{name}.bias"] = bias
-            del (
-                weight,
-                max_scale,
-                weight_scale_2,
-                input_scale_2,
-                quant_max_scale,
-                bias,
-                packed,
-                local_scale,
-                weight_global_scale,
-            )
+        rank0_error = self._collect_unconsumed_state(consumed_prefixes, rank, rank0_error)
+        if rank == 0 and rank0_error is None:
+            try:
+                self._focus_nvfp4_fusion_summary = harmonize_nvfp4_fused_scales(
+                    self._rank0_state_dict
+                )
+            except BaseException as exc:  # noqa: B036
+                if not dist_active:
+                    raise
+                rank0_error = exc
+                self._rank0_state_dict.clear()
 
-        for pname, param in self.quant_model.model.named_parameters():
-            if any(pname.startswith(prefix + ".") for prefix in consumed_prefixes):
-                continue
-            with gathered_param_if_zero3(param):
-                if rank == 0:
-                    self._rank0_state_dict[pname] = param.detach().cpu().clone()
-
+        _propagate_rank0_error(
+            rank0_error,
+            "converting FOCUS NVFP4 checkpoint",
+            fallback_device=_model_device(self.quant_model.model),
+        )
         if rank == 0:
-            for module_name, module in self.quant_model.model.named_modules():
-                if any(
-                    module_name == prefix or module_name.startswith(prefix + ".")
-                    for prefix in consumed_prefixes
-                ):
-                    continue
-                for buffer_name, buffer in module.named_buffers(recurse=False):
-                    if buffer is None or buffer_name in module._non_persistent_buffers_set:
-                        continue
-                    full_key = f"{module_name}.{buffer_name}" if module_name else buffer_name
-                    if full_key not in self._rank0_state_dict:
-                        self._rank0_state_dict[full_key] = buffer.detach().cpu().clone()
-            self._focus_nvfp4_fusion_summary = harmonize_nvfp4_fused_scales(self._rank0_state_dict)
             print_info(
                 "[FOCUS NVFP4] convert done: rank0 state_dict has "
                 f"{len(self._rank0_state_dict)} tensors; fused scale harmonization: "
@@ -390,6 +519,12 @@ class QAT:
             return
 
         self._validate_focus_real_export_source()
+        rank = _rank()
+        if self.save_fmt == "real_and_kvcache":
+            self._rank0_kv_scales = self._collect_kv_cache_scales(rank)
+        else:
+            self._rank0_kv_scales = None
+
         if self._is_focus_mxfp4_export():
             self._convert_focus_mxfp4()
             return
@@ -398,7 +533,6 @@ class QAT:
             return
 
         zero3 = model_has_zero3_params(self.quant_model.model)
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         quant_algo = self.quant_info.quant_algo
 
         if not zero3:
@@ -446,7 +580,9 @@ class QAT:
             f"[rank{rank}] Start QAT convert (ZeRO-3 mode: stream rank0 "
             "state_dict, keep model structure intact)..."
         )
-        self._rank0_state_dict = {} if rank == 0 else {}
+        self._rank0_state_dict = {}
+        dist_active = _dist_active()
+        rank0_error = None
 
         quant_linear_modules = [
             (n, m) for n, m in self.quant_model.model.named_modules() if isinstance(m, QuantLinear)
@@ -461,12 +597,11 @@ class QAT:
             # branch completes.
             weight = self._sym_gather_clone(module.weight)
             bias = self._sym_gather_clone(getattr(module, "bias", None))
-            weight_scale = None
-            if hasattr(module, "weight_quantizer"):
-                weight_scale = _qdq_weight_scale(
-                    module.weight_quantizer,
-                    self._sym_gather_clone(module.weight_quantizer.scale),
-                )
+            weight_scale_raw = (
+                self._sym_gather_clone(module.weight_quantizer.scale)
+                if hasattr(module, "weight_quantizer")
+                else None
+            )
             input_scale = None
             if module.use_act_quant and hasattr(module, "act_quantizer"):
                 aq = module.act_quantizer
@@ -475,140 +610,153 @@ class QAT:
 
             consumed_prefixes.add(name)
 
-            if rank != 0:
-                # Drop the clone immediately; next iteration will overwrite
-                # these locals anyway but be explicit for clarity.
-                del weight, bias, weight_scale, input_scale
-                continue
-
-            # rank0 only: run the fp8/int quantize path via a throwaway
-            # QDQModule, then move its params into the consolidated dict
-            # and discard the module.
-            qdq_module = QDQModule(
-                quant_algo=quant_algo,
-                weight=weight,
-                weight_scale=weight_scale,
-                bias=bias,
-                group_size=(
-                    module.weight_quantizer.group_size
-                    if hasattr(module, "weight_quantizer")
-                    and hasattr(module.weight_quantizer, "group_size")
-                    else 128
-                ),
-                input_scale=input_scale,
-            )
-            for sub_name, p in qdq_module.named_parameters(recurse=False):
-                self._rank0_state_dict[f"{name}.{sub_name}"] = p.detach().cpu()
-            for sub_name, b in qdq_module.named_buffers(recurse=False):
-                if sub_name in qdq_module._non_persistent_buffers_set:
-                    continue
-                self._rank0_state_dict[f"{name}.{sub_name}"] = b.detach().cpu()
-            del qdq_module, weight, bias, weight_scale, input_scale
+            if rank == 0 and rank0_error is None:
+                try:
+                    weight_scale = (
+                        _qdq_weight_scale(module.weight_quantizer, weight_scale_raw)
+                        if hasattr(module, "weight_quantizer")
+                        else None
+                    )
+                    qdq_module = QDQModule(
+                        quant_algo=quant_algo,
+                        weight=weight,
+                        weight_scale=weight_scale,
+                        bias=bias,
+                        group_size=(
+                            module.weight_quantizer.group_size
+                            if hasattr(module, "weight_quantizer")
+                            and hasattr(module.weight_quantizer, "group_size")
+                            else 128
+                        ),
+                        input_scale=input_scale,
+                    )
+                    for sub_name, p in qdq_module.named_parameters(recurse=False):
+                        self._rank0_state_dict[_qualify_key(name, sub_name)] = p.detach().cpu()
+                    for sub_name, b in qdq_module.named_buffers(recurse=False):
+                        if sub_name in qdq_module._non_persistent_buffers_set:
+                            continue
+                        self._rank0_state_dict[_qualify_key(name, sub_name)] = b.detach().cpu()
+                    del qdq_module
+                except BaseException as exc:  # noqa: B036
+                    if not dist_active:
+                        raise
+                    rank0_error = exc
+                    self._rank0_state_dict.clear()
+            del weight, bias, weight_scale_raw, input_scale
 
         # Second pass: params/buffers that are NOT inside a QuantLinear
         # (embeddings, lm_head, layernorms, MoE router gate, ...). The
         # collective order MUST be identical across ranks, so this loop
         # runs on every rank; only rank0 keeps the data.
-        for pname, param in self.quant_model.model.named_parameters():
-            if any(pname.startswith(p + ".") for p in consumed_prefixes):
-                continue
-            with gathered_param_if_zero3(param):
-                if rank == 0:
-                    self._rank0_state_dict[pname] = param.detach().cpu().clone()
-
+        rank0_error = self._collect_unconsumed_state(consumed_prefixes, rank, rank0_error)
+        _propagate_rank0_error(
+            rank0_error,
+            "converting ZeRO-3 QAT checkpoint",
+            fallback_device=_model_device(self.quant_model.model),
+        )
         if rank == 0:
-            for module_name, mod in self.quant_model.model.named_modules():
-                for buf_name, buf in mod.named_buffers(recurse=False):
-                    if buf is None or buf_name in mod._non_persistent_buffers_set:
-                        continue
-                    full_key = f"{module_name}.{buf_name}" if module_name else buf_name
-                    if full_key in self._rank0_state_dict:
-                        continue
-                    self._rank0_state_dict[full_key] = buf.detach().cpu().clone()
             print_info(
                 f"[zero3] convert done: rank0 state_dict has "
                 f"{len(self._rank0_state_dict)} tensors."
             )
 
-    def _save_kv_cache_scales(self, save_path: str):
-        """Extract and save KV cache scales to a safetensors file."""
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    def _collect_kv_cache_scales(self, rank: int):
+        """Gather KV cache scales from ``QuantLinear`` modules symmetrically."""
         kv_scales = {}
         for name, module in self.quant_model.model.named_modules():
             if not isinstance(module, QuantLinear):
                 continue
             if not module.use_qkv_quant or not hasattr(module, "qkv_quantizer"):
                 continue
-            # Map k_proj / v_proj to k_cache / v_cache
-            if name.endswith(".k_proj"):
-                cache_name = name.replace(".k_proj", ".k_cache")
-            elif name.endswith(".v_proj"):
-                cache_name = name.replace(".v_proj", ".v_cache")
+            # Map trailing k_proj / v_proj segment to k_cache / v_cache
+            prefix, sep, leaf = name.rpartition(".")
+            if leaf == "k_proj":
+                cache_name = f"{prefix}{sep}k_cache"
+            elif leaf == "v_proj":
+                cache_name = f"{prefix}{sep}v_cache"
             else:
                 continue
             scale_key = f"{cache_name}.scale"
-            scale_tensor = self._gather_clone(module.qkv_quantizer.scale)
+            scale_tensor = self._gather_clone(getattr(module.qkv_quantizer, "scale", None))
             if scale_tensor is not None and rank == 0:
-                kv_scales[scale_key] = scale_tensor.float()
+                kv_scales[scale_key] = scale_tensor.float().contiguous()
+        return kv_scales
 
-        if rank != 0:
-            return
-        os.makedirs(save_path, exist_ok=True)
+    def _save_kv_cache_scales(self, save_path: str):
+        """Extract and save KV cache scales to a safetensors file."""
+        rank = _rank()
+        kv_scales = getattr(self, "_rank0_kv_scales", None)
+        if kv_scales is None:
+            kv_scales = self._collect_kv_cache_scales(rank)
+
         out_file = os.path.join(save_path, "kv_cache_scales.safetensors")
-        save_file(kv_scales, out_file)
-        print_info(f"Saved {len(kv_scales)} KV cache scales to: {out_file}")
+
+        def _write_kv():
+            os.makedirs(save_path, exist_ok=True)
+            save_file(kv_scales, out_file)
+            print_info(f"Saved {len(kv_scales)} KV cache scales to: {out_file}")
+
+        _run_rank0_io(
+            _write_kv,
+            f"saving KV cache scales to {out_file!r}",
+            fallback_device=_model_device(self.quant_model.model),
+        )
+
+    def _resolve_real_save_func(self):
+        if self._is_focus_mxfp4_export():
+            return FocusMXFP4SaveVllmHF(self.quant_model)
+        if self._is_focus_nvfp4_export():
+            return FocusNVFP4SaveVllmHF(self.quant_model)
+        return self.quant_model.get_save_func()(self.quant_model)
 
     def save(self, save_path: str):
         # "fake": save fake-quant state_dict.
         if self.save_fmt == "fake":
-            parts = save_path.rsplit("/")
-            save_path = os.path.join("/".join(parts[:-1]), parts[-1] + "_fake_quant_model.pt")
-            print_info(f"Start save QAT fake ckpt to: {save_path}")
+            save_file_path = _resolve_fake_save_path(save_path)
+            print_info(f"Start save QAT fake ckpt to: {save_file_path}")
 
-            if model_has_zero3_params(self.quant_model.model):
-                rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-                cpu_state = consolidated_state_dict(self.quant_model.model)
-                if rank == 0:
-                    torch.save(cpu_state, save_path)
-                if torch.distributed.is_available() and torch.distributed.is_initialized():
-                    torch.distributed.barrier()
-            else:
-                cpu_state = self.trainer.external_trainer.model.state_dict()
-                torch.save(cpu_state, save_path)
+            is_zero3 = model_has_zero3_params(self.quant_model.model)
+            cpu_state = consolidated_state_dict(self.quant_model.model) if is_zero3 else None
 
-        # "real": save real-quant model via model-specific save function
-        elif self.save_fmt == "real":
-            if self._is_focus_mxfp4_export():
-                save_func = FocusMXFP4SaveVllmHF(self.quant_model)
-            elif self._is_focus_nvfp4_export():
-                save_func = FocusNVFP4SaveVllmHF(self.quant_model)
-            else:
-                save_func = self.quant_model.get_save_func()(self.quant_model)
-            save_via_model_save_func(
-                self.quant_model,
-                save_func,
-                os.path.join(save_path, "final_quant_checkpoint"),
-                prebuilt_state_dict=self._rank0_state_dict,
+            def _write_fake():
+                parent = os.path.dirname(save_file_path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                state = cpu_state if is_zero3 else self.quant_model.model.state_dict()
+                torch.save(state, save_file_path)
+
+            _run_rank0_io(
+                _write_fake,
+                f"saving QAT fake checkpoint to {save_file_path!r}",
+                fallback_device=_model_device(self.quant_model.model),
             )
+
+        # "real" / "real_and_kvcache": save real-quant model (+ optional KV cache scales)
+        elif self.save_fmt in ("real", "real_and_kvcache"):
+            save_func = self._resolve_real_save_func()
+            ckpt_dir = os.path.join(save_path, "final_quant_checkpoint")
+            prebuilt = getattr(self, "_rank0_state_dict", None)
+            is_zero3 = model_has_zero3_params(self.quant_model.model)
+            fallback_dev = _model_device(self.quant_model.model)
+            has_prebuilt = _broadcast_flag(prebuilt is not None, fallback_dev)
+            if not is_zero3 and not has_prebuilt:
+                _run_rank0_io(
+                    lambda: save_func.save(ckpt_dir),
+                    f"saving real QAT checkpoint to {ckpt_dir!r}",
+                    fallback_device=fallback_dev,
+                )
+            else:
+                save_via_model_save_func(
+                    self.quant_model,
+                    save_func,
+                    ckpt_dir,
+                    prebuilt_state_dict=prebuilt,
+                )
+            if self.save_fmt == "real_and_kvcache":
+                self._save_kv_cache_scales(ckpt_dir)
 
         # "save_kvcache_only": only export KV cache scales (kv_cache_scales.safetensors)
         elif self.save_fmt == "save_kvcache_only":
-            self._save_kv_cache_scales(os.path.join(save_path, "final_quant_checkpoint"))
-
-        # "real_and_kvcache": save real-quant model AND KV cache scales
-        elif self.save_fmt == "real_and_kvcache":
-            if self._is_focus_mxfp4_export():
-                save_func = FocusMXFP4SaveVllmHF(self.quant_model)
-            elif self._is_focus_nvfp4_export():
-                save_func = FocusNVFP4SaveVllmHF(self.quant_model)
-            else:
-                save_func = self.quant_model.get_save_func()(self.quant_model)
-            save_via_model_save_func(
-                self.quant_model,
-                save_func,
-                os.path.join(save_path, "final_quant_checkpoint"),
-                prebuilt_state_dict=self._rank0_state_dict,
-            )
             self._save_kv_cache_scales(os.path.join(save_path, "final_quant_checkpoint"))
 
         else:
