@@ -877,6 +877,20 @@ class VLMTransformersBackend(BaseBackend):
         default_kwargs.update(self.kwargs)
         return default_kwargs
 
+    def _build_mm_token_type_kwargs(self, input_ids: torch.Tensor) -> dict:
+        """
+        Mark image tokens with 1 and video tokens with 2, like the processor does.
+
+        Qwen-VL models need this to compute their 3D position ids. HunYuanVL gets its
+        position ids from the dataset instead.
+        """
+        if self.target_model_type not in ("qwen3_vl", "qwen2_5_vl"):
+            return {}
+        mm_token_type_ids = torch.zeros_like(input_ids)
+        mm_token_type_ids[input_ids == self.model.config.image_token_id] = 1
+        mm_token_type_ids[input_ids == self.model.config.video_token_id] = 2
+        return {"mm_token_type_ids": mm_token_type_ids}
+
     def get_hidden_states_and_logits(
         self,
         input_ids: torch.Tensor,
@@ -925,6 +939,7 @@ class VLMTransformersBackend(BaseBackend):
                 image_grid_thw=image_grid_thw,
                 output_hidden_states=True,
                 output_logits=True,
+                **self._build_mm_token_type_kwargs(input_ids),
             )
 
         handle.remove()
@@ -998,6 +1013,7 @@ class VLMTransformersBackend(BaseBackend):
                 attention_mask=attention_mask,
                 output_hidden_states=True,
                 output_logits=True,
+                **self._build_mm_token_type_kwargs(input_ids),
             )
 
         handle.remove()
