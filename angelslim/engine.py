@@ -315,6 +315,14 @@ class Engine:
         """
         assert save_path, "Save path must be provided in model_config or as an argument"
 
+        # Capture rank-0 ownership BEFORE compressor.save() can tear down the
+        # distributed process group (e.g. DeepSeekV3PTQSaveMulti.save).
+        is_rank_zero = (
+            torch.distributed.get_rank() == 0
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
+            else (os.environ.get("RANK") or "0").strip() == "0"
+        )
+
         compressors = self.compressor
         for idx, compress_type in enumerate(self.compress_type):
             if self.only_inference[idx]:
@@ -322,8 +330,8 @@ class Engine:
             # Save quantized model
             compressors[idx].save(save_path)
 
-            # Save all config
-            if config is not None and compress_type != "QAT":
+            # Save all config on Rank 0 only to avoid multi-rank write races.
+            if config is not None and compress_type != "QAT" and is_rank_zero:
                 config_dict = asdict(config)
                 config_dict["debug_info"] = {
                     "python": sys.version,
@@ -340,7 +348,10 @@ class Engine:
                     config_dict["dataset_config"], dict
                 ):
                     config_dict["dataset_config"]["data_path"] = "Data Path"
-                with open(os.path.join(save_path, "angelslim_config.json"), "w") as f:
+                os.makedirs(save_path, exist_ok=True)
+                with open(
+                    os.path.join(save_path, "angelslim_config.json"), "w", encoding="utf-8"
+                ) as f:
                     json.dump(config_dict, f, indent=4)
 
         print_info(f"Compressed model saved to {save_path}")

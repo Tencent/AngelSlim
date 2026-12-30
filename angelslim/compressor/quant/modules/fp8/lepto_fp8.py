@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 
 from .....utils import find_parent_layer_and_sub_name, get_best_device, print_info
+from ...core.diagnostics import capture_ref_weight, record_qdq_weight_error
 from ...core.quant_func import get_fp_maxval
 from ...modules.catcher import Catcher
 from .lepto_scale import AutoLayerScale
@@ -35,6 +36,7 @@ class LeptoFP8:
         hidden_size=2560,
         model_arch_type=None,
         low_memory=False,
+        diagnostic_reporter=None,
     ):
         """
         Args:
@@ -47,6 +49,7 @@ class LeptoFP8:
         super(LeptoFP8, self).__init__()
         self.ptq_hook = ptq_hook
         self.quant_model = model  # self.quant_model
+        self.diagnostic_reporter = diagnostic_reporter
         self.modal_type = self.quant_model.modal_type
         self.layers = self.quant_model.get_quant_module()
         self.quant_bits = self.quant_model.quant_config.quant_bit
@@ -253,9 +256,24 @@ class LeptoFP8:
 
         # 2. insert qdq module
         quant_convert_module = self.quant_model.get_quant_convert_module()
+        quant_algo = getattr(self.quant_model.quant_config, "quant_algo", "fp8_lepto")
         for name, sub_layer in self.ptq_hook.quant_layers_dict.items():
             parent_layer, sub_name = find_parent_layer_and_sub_name(quant_convert_module, name)
 
+            ref_weight = (
+                capture_ref_weight(sub_layer) if self.diagnostic_reporter is not None else None
+            )
             qdq_module = self.quant_model.get_qdq_module(sub_layer, name)
+            if self.diagnostic_reporter is not None and ref_weight is not None:
+                record_qdq_weight_error(
+                    self.diagnostic_reporter,
+                    name,
+                    sub_layer,
+                    qdq_module,
+                    self.quant_model,
+                    quant_algo,
+                    ref_weight,
+                )
+                del ref_weight
             setattr(parent_layer, sub_name, qdq_module)
         self.quant_model.quantized = True

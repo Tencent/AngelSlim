@@ -13,6 +13,15 @@
 # limitations under the License.
 
 from .config import *  # noqa: F401 F403
+from .diagnostics import (  # noqa: F401
+    QuantDiagnosticReporter,
+    StreamingErrorAccumulator,
+    capture_ref_weight,
+    effective_scale_dicts,
+    merge_distributed_reports,
+    reconstruct_qdq_weight,
+    record_qdq_weight_error,
+)
 from .hook import PTQHook  # noqa: F401
 from .metrics import LossFilter, mse_loss, snr_loss  # noqa: F401
 from .packing_utils import (  # noqa: F401
