@@ -45,8 +45,8 @@ TOOL_CALL = {
 TOOL_RESULT = {"role": "tool", "tool_call_id": "1", "content": "18C"}
 
 
-@pytest.fixture
-def load_jsonl(tmp_path):
+@pytest.fixture(params=["left", "right"])
+def load_jsonl(tmp_path, request):
     vocab = {char: i for i, char in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
     tokenizer = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     tokenizer.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
@@ -55,6 +55,7 @@ def load_jsonl(tmp_path):
         tokenizer_object=tokenizer, eos_token="[EOS]", pad_token="[PAD]"
     )
     processor.chat_template = CHAT_TEMPLATE
+    processor.padding_side = request.param
 
     def load(*conversations):
         """Return the (full text, supervised text) pair of every sample."""

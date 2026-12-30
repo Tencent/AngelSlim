@@ -263,15 +263,13 @@ class TextDataset(BaseDataset):
                     add_special_tokens=False,
                 )
 
-                # Build labels: HF CausalLM shifts labels internally, so
-                # the label at position ``t`` supervises the prediction of
-                # ``input_ids[t+1]``. Positions before (and at) the end of
-                # the prompt are set to -100 so they contribute no loss.
+                # HF CausalLM shifts labels internally. Count only real tokens
+                # toward the prompt length so left padding cannot expose it.
                 input_ids = model_inputs["input_ids"]
                 attention_mask = model_inputs["attention_mask"]
                 labels = input_ids.clone()
                 if self.is_sft_data:
-                    labels[:, :prompt_len] = -100
+                    labels[attention_mask.cumsum(dim=1) <= prompt_len] = -100
                 # Also mask padding tokens.
                 labels[attention_mask == 0] = -100
                 if (labels != -100).sum().item() == 0:
