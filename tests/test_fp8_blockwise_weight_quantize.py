@@ -19,6 +19,7 @@ import math
 import pytest
 import torch
 
+from angelslim.compressor.quant.core import weight_quantize
 from angelslim.compressor.quant.core.weight_quantize import create_fp8_quantized_param
 
 BLOCK = (128, 128)
@@ -77,6 +78,29 @@ def test_blockwise_scales_match_tiles(shape):
     ]
     tile_amax = tile_amax * torch.finfo(torch.float8_e4m3fn).max
     assert ((deq - weight).abs() <= tile_amax / 16).all()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("block", [(8, 4), (-1, -1)])
+def test_chunked_experts_match_individual_matrices(monkeypatch, dtype, block):
+    torch.manual_seed(42)
+    weight = torch.randn(2, 3, 19, 13, dtype=dtype)
+    weight[0, 0] = 0
+    weight[1, 2, -1, -1] = 100
+    original = weight.clone()
+    expected = [create_fp8_quantized_param(matrix, block) for matrix in weight.flatten(0, 1)]
+
+    # Force chunk boundaries inside and between experts, including a partial tail.
+    monkeypatch.setattr(weight_quantize, "_FP8_CHUNK_ELEMENTS", 2 * 8 * 16)
+    q, scales = create_fp8_quantized_param(weight, block)
+    assert q.shape == weight.shape
+    assert scales.shape == ((2, 3) if block == (-1, -1) else (2, 3, 3, 4))
+    assert q.is_contiguous() and scales.is_contiguous()
+    assert torch.equal(weight, original)
+    for i, (expected_q, expected_scale) in enumerate(expected):
+        actual = q.flatten(0, 1)[i]
+        assert torch.equal(actual.view(torch.uint8), expected_q.view(torch.uint8))
+        assert torch.equal(scales.flatten(0, 1)[i], expected_scale)
 
 
 def test_all_zero_tile_stays_finite():

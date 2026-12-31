@@ -59,6 +59,10 @@ SUFFIX_TO_QUANT = [
 ]
 
 
+# Target 16 MiB per temporary float32 tensor, with at least one full row of tiles.
+_FP8_CHUNK_ELEMENTS = 4 * 1024 * 1024
+
+
 def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
     """Quantize weights to FP8 format using blockwise quantization.
 
@@ -78,7 +82,6 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
     tensorwise = block_size_m == -1 and block_size_n == -1
     rows, cols = param.shape[-2:]
     lead_shape = tuple(param.shape[:-2])
-    original_device = param.device  # noqa: F841
 
     # Tensor-wise
     if block_size_m == -1 or block_size_m > rows:
@@ -106,38 +109,26 @@ def create_fp8_quantized_param(param, weight_block_size=(128, 128)):
         param = torch.concat([param, pad], dim=-1)
     param_value_shape = param.shape
 
-    # Convert to float and reshape for blockwise quantization
-    param_value = (
-        param.float()
-        .reshape(
-            -1,
-            num_blocks_m,
-            block_size_m,
-            num_blocks_n,
-            block_size_n,
-        )
-        .permute(0, 1, 3, 2, 4)
-    )
+    # Fold the leading dimensions into the block rows before upcasting. Each
+    # slice contains whole tiles, so no scale reduction crosses a chunk boundary.
+    blocks = param.reshape(-1, block_size_m, num_blocks_n, block_size_n)
+    rows_per_chunk = max(1, _FP8_CHUNK_ELEMENTS // (block_size_m * param.shape[-1]))
+    quantized = torch.empty(blocks.shape, dtype=torch.float8_e4m3fn, device=param.device)
+    scale_inv = torch.empty((len(blocks), num_blocks_n), dtype=torch.float32, device=param.device)
 
-    del param
-    torch.cuda.empty_cache()
+    for start in range(0, len(blocks), rows_per_chunk):
+        chunk = slice(start, start + rows_per_chunk)
+        values = blocks[chunk].float()
+        max_abs = values.abs().amax(dim=(1, 3))
+        # An all-zero tile needs unit scale to avoid 0 * inf.
+        max_abs = torch.where(max_abs == 0, torch.full_like(max_abs, fp8_max), max_abs)
+        scale = fp8_max / max_abs
+        scale_inv[chunk] = scale
+        scaled = values * scale[:, None, :, None]
+        quantized[chunk].copy_(scaled.clamp_(min=fp8_min, max=fp8_max))
+        del values, scaled
 
-    # Calculate scaling factor for each block. An all-zero block gets scale 1 so that
-    # it quantizes to zeros instead of 0 * inf = NaN.
-    max_abs = torch.amax(torch.abs(param_value), dim=(-1, -2))
-    max_abs = torch.where(max_abs == 0, torch.full_like(max_abs, fp8_max), max_abs)
-    scale_inv = fp8_max / max_abs
-    scale_inv = scale_inv.unsqueeze(-1).unsqueeze(-1)
-
-    # Quantize the weights
-    quantized_param = torch.clamp(param_value * scale_inv, min=fp8_min, max=fp8_max).to(
-        torch.float8_e4m3fn
-    )
-    del param_value
-    torch.cuda.empty_cache()
-
-    quantized_param = quantized_param.permute(0, 1, 3, 2, 4)
-    quantized_param = quantized_param.reshape(param_value_shape)[..., :rows, :cols]
+    quantized_param = quantized.reshape(param_value_shape)[..., :rows, :cols]
 
     # Keep the block grid as (..., rows/bm, cols/bn) even when one side has a
     # single block; only the tensor-wise scale collapses to one value per matrix.
