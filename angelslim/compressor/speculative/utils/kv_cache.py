@@ -1,4 +1,11 @@
+from __future__ import annotations
+
 import torch
+
+
+def _validate_non_negative_int(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
 
 
 class KVCache:
@@ -11,7 +18,7 @@ class KVCache:
 
     Attributes:
         data (torch.Tensor): The tensor storing keys and values.
-        current_length (int): Current length of the data being stored.
+        current_length (torch.Tensor): 0-D CPU tensor tracking the current length.
     """
 
     def __init__(self, data, current_length):
@@ -20,20 +27,17 @@ class KVCache:
 
         Args:
             data (torch.Tensor): Initial tensor to store the keys and values.
-            current_length (int): Initial length of the data.
+            current_length (torch.Tensor): 0-D CPU tensor tracking current length.
         """
         self.data = data
         self.current_length = current_length
+        self._dim = 2
 
     @property
     def shape(self):
         """Return the shape of the data tensor with updated length."""
-        return (
-            self.data.shape[0],
-            self.data.shape[1],
-            self.current_length.item(),
-            self.data.shape[3],
-        )
+        cur = int(self.current_length.item())
+        return tuple(cur if i == self._dim else s for i, s in enumerate(self.data.shape))
 
     def copy(self, indices: torch.Tensor, prev_length: int, dim: int = 2):
         """
@@ -45,9 +49,11 @@ class KVCache:
             dim (int, optional): Dimension along which copying should be performed.
                 Default is 2.
         """
-        tgt = self.data.index_select(dim, indices)
+        _validate_non_negative_int(prev_length, "prev_length")
+        tgt = self.data.index_select(dim, indices.to(self.data.device))
         dst = self.data.narrow(dim, prev_length, tgt.shape[dim])
         dst.copy_(tgt, non_blocking=True)
+        self._dim = dim % self.data.ndim
         self.current_length.fill_(prev_length + tgt.shape[dim])
 
     def cat(self, tensor: torch.Tensor, dim: int = 2):
@@ -62,10 +68,31 @@ class KVCache:
         Returns:
             torch.Tensor: The data tensor after concatenation up to the current length.
         """
-        dst = self.data.narrow(dim, self.current_length, tensor.shape[dim])
+        if self.data.device.type == "meta" and tensor.device.type != "meta":
+            raise NotImplementedError(
+                "Cannot concatenate a non-meta tensor into a meta-device KVCache"
+            )
+        start = int(self.current_length.item())
+        if start < 0:
+            raise ValueError(f"current_length must be non-negative, got {start}")
+        dst = self.data.narrow(dim, start, tensor.shape[dim])
         dst.copy_(tensor)
-        self.current_length.add_(tensor.shape[dim])
-        return torch.narrow(self.data, 2, 0, self.current_length)
+        new_length = start + tensor.shape[dim]
+        self._dim = dim % self.data.ndim
+        self.current_length.fill_(new_length)
+        out = torch.narrow(self.data, dim, 0, new_length)
+        return out if out.device == tensor.device else out.to(tensor.device)
+
+
+def _resolve_layer_devices(model, num_hidden_layers: int) -> list[torch.device]:
+    """Return the ``torch.device`` of each decoder layer's ``self_attn.q_proj``."""
+    backbone = getattr(model, "model", None)
+    layers = getattr(backbone, "layers", None) if backbone is not None else None
+    if layers is None:
+        layers = model.layers
+    return [
+        torch.device(layers[i].self_attn.q_proj.weight.device) for i in range(num_hidden_layers)
+    ]
 
 
 def initialize_past_key_values(model, max_length=2200):
@@ -78,93 +105,70 @@ def initialize_past_key_values(model, max_length=2200):
 
     Args:
         model (nn.Module): The transformer model for which past key-value states
-        need to be initialized.
+            need to be initialized.
+        max_length (int, optional): Maximum sequence length capacity per layer.
+            Defaults to 2200.
 
     Returns:
         tuple:
             - past_key_values (list):
                 A list of KVCache objects for each layer in the model.
-            - past_key_values_data (torch.Tensor):
-                The tensor that will store all keys and values.
+            - past_key_values_data (list[torch.Tensor]):
+                Contiguous per-device-segment tensors storing keys and values.
             - current_length_data (torch.Tensor):
-                 A tensor tracking the current length of keys/values in the cache.
+                A CPU tensor tracking the current length of keys/values in the cache.
     """
-    # Extracting configuration from the model
+    _validate_non_negative_int(max_length, "max_length")
+
     config = model.config
-    # Initializing the batch size to 1, this can be modified if different
-    # batch sizes are required
     batch_size = 1
-    # Initializing a tensor to store past keys and values for all layers
+    head_dim = getattr(config, "head_dim", None)
+    if head_dim is None:
+        head_dim = config.hidden_size // config.num_attention_heads
+    num_kv_heads = getattr(config, "num_key_value_heads", None)
+    if num_kv_heads is None:
+        num_kv_heads = config.num_attention_heads
 
-    head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+    num_layers = config.num_hidden_layers
+    # [IMPORTANT] Kept on CPU for quick access and updates.
+    current_length_data = torch.zeros(num_layers * 2, dtype=torch.long, device="cpu")
+    if num_layers == 0:
+        return [], [], current_length_data
 
-    devices = []
-    for i in range(config.num_hidden_layers):
-        try:
-            device = model.model.layers[i].self_attn.q_proj.weight.device
-        except:  # noqa: B001, E722
-            device = model.layers[i].self_attn.q_proj.weight.device
-        devices.append(device)
+    devices = _resolve_layer_devices(model, num_layers)
+
+    # Group contiguous layers on the same torch.device once so segment buffer
+    # allocation and KVCache slice assignment stay in lockstep across
+    # non-contiguous, descending, interleaved, and CPU-offloaded device maps.
+    segments: list[tuple[torch.device, list[int]]] = []
+    for layer_idx, device in enumerate(devices):
+        if segments and segments[-1][0] == device:
+            segments[-1][1].append(layer_idx)
+        else:
+            segments.append((device, [layer_idx]))
+
     past_key_values_data_list = []
-    startnum = 0
-    startdevice = devices[0]
-    for _, i in enumerate(devices):
-        if startdevice != i:
-            past_key_values_data = torch.zeros(
-                startnum * 2,
-                batch_size,
-                config.num_key_value_heads,
-                max_length,
-                head_dim,
-                device=startdevice,
-                dtype=model.dtype,
+    past_key_values = []
+    for segment_device, layer_indices in segments:
+        past_key_values_data = torch.zeros(
+            len(layer_indices) * 2,
+            batch_size,
+            num_kv_heads,
+            max_length,
+            head_dim,
+            device=segment_device,
+            dtype=model.dtype,
+        )
+        past_key_values_data_list.append(past_key_values_data)
+        for bias, layer_idx in enumerate(layer_indices):
+            past_key_values.append(
+                [
+                    KVCache(
+                        past_key_values_data[2 * bias + j],
+                        current_length_data[layer_idx * 2 + j],
+                    )
+                    for j in range(2)
+                ]
             )
-            past_key_values_data_list.append(past_key_values_data)
-            startdevice = i
-            startnum = 0
-        startnum += 1
-    past_key_values_data = torch.zeros(
-        startnum * 2,
-        batch_size,
-        config.num_key_value_heads,
-        max_length,
-        head_dim,
-        device=startdevice,
-        dtype=model.dtype,
-    )
-    past_key_values_data_list.append(past_key_values_data)
-    # Initialize tensor to store the current length of the cached data for all layers.
-    # [IMPORTANT] It needs to be kept on CPU for quick access and updates.
-    current_length_data = torch.zeros(config.num_hidden_layers * 2, dtype=torch.long, device="cpu")
-    # Creating a KVCache for each pair of key and value in all layers
-    past_key_values = [] * config.num_hidden_layers
 
-    bias = 0
-    start_data_m = devices[0].index
-    for i in range(config.num_hidden_layers):
-        data_m = devices[i].index
-        if data_m != start_data_m:
-            bias = 0
-            start_data_m = data_m
-        try:
-            past_key_values.append(
-                [
-                    KVCache(
-                        past_key_values_data_list[data_m - devices[0].index][2 * bias + j],
-                        current_length_data[i * 2 + j],
-                    )
-                    for j in range(2)
-                ]
-            )
-        except:  # noqa: B001, E722
-            past_key_values.append(
-                [
-                    KVCache(
-                        past_key_values_data_list[0][2 * bias + j],
-                        current_length_data[i * 2 + j],
-                    )
-                    for j in range(2)
-                ]
-            )
-        bias += 1
     return past_key_values, past_key_values_data_list, current_length_data
