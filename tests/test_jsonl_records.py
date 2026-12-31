@@ -62,6 +62,29 @@ def test_local_jsonl_record_limit(loader, encoding, tmp_path, monkeypatch):
     assert len(dataset) == 2
 
 
+@pytest.mark.parametrize("model_name", ["Qwen3VL", "HunyuanVL"])
+def test_multimodal_text_followup_keeps_the_image_turn(tmp_path, monkeypatch, model_name):
+    path = tmp_path / "dialog.jsonl"
+    turns = [
+        {"role": "system", "content": "Answer briefly."},
+        {"role": "user", "content": [{"type": "image", "image": "sample.png"}]},
+        {"role": "assistant", "content": "A mountain."},
+        {"role": "user", "content": "What color is it?"},
+    ]
+    path.write_text(json.dumps({"messages": turns}) + "\n", encoding="utf-8")
+
+    def capture(self, messages, tools):
+        self.data.append(messages)
+
+    monkeypatch.setattr(MultiModalDataset, "_process_and_append", capture)
+    dataset = MultiModalDataset(None, data_source=str(path), model_name=model_name)
+    assert len(dataset) == 1
+    messages = dataset.data[0]
+    assert messages[1]["content"][0]["image"] == str(tmp_path / "images" / "sample.png")
+    assert messages[3]["content"] == [{"type": "text", "text": "What color is it?"}]
+    assert messages[2]["content"] == "A mountain."
+
+
 def test_malformed_nonblank_json_is_reported(tmp_path):
     path = tmp_path / "broken.jsonl"
     path.write_text("not JSON\n", encoding="utf-8")
