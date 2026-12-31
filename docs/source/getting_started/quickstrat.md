@@ -48,7 +48,7 @@ python3 tools/run.py -c configs/qwen3_5/fp8_blockwise/qwen3_5-9b_fp8_blockwise.y
 投机采样（Speculative Decoding）是一种加速大语言模型推理的技术，通过草稿模型预测多个token，然后由主模型一次性进行验证，从而提高生成效率。
 Eagle3是目前使用最多、加速效果最好的投机采样方法，AngelSlim提供了完整的Eagle3训练和基准测试工具。
 
-具体使用请参考[使用文档](../features/speculative_decoding/eagle.md)。
+具体使用请参考[使用文档](../features/speculative_decoding/eagle/eagle.md)。
 
 ## 部署
 
