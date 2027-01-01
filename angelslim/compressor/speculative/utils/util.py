@@ -1,13 +1,39 @@
+import json
+import os
 import random
 from collections import deque
+from collections.abc import Mapping
+from typing import Any, Dict, Iterable, Optional, Tuple, Union
 
 import torch
+from safetensors import safe_open
 from transformers.generation.logits_process import (
     LogitsProcessorList,
     RepetitionPenaltyLogitsProcessor,
     TemperatureLogitsWarper,
     TopKLogitsWarper,
     TopPLogitsWarper,
+)
+
+try:
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.utils import EntryNotFoundError, LocalEntryNotFoundError
+except ImportError:
+    hf_hub_download = None
+    EntryNotFoundError = None
+    LocalEntryNotFoundError = None
+
+DEFAULT_EMBED_WEIGHT_KEY = "model.embed_tokens.weight"
+_VLM_EMBED_WEIGHT_FALLBACK_KEYS = (
+    DEFAULT_EMBED_WEIGHT_KEY,
+    "model.language_model.embed_tokens.weight",
+    "language_model.model.embed_tokens.weight",
+)
+_TIED_LM_HEAD_WEIGHT_KEY = "lm_head.weight"
+_MISSING_FILE_EXCEPTIONS: Tuple[type, ...] = tuple(
+    exc
+    for exc in (FileNotFoundError, EntryNotFoundError, LocalEntryNotFoundError)
+    if exc is not None
 )
 
 
@@ -348,4 +374,335 @@ def padding(tensor, left=True):
         tensor = torch.cat((zeropadding, tensor[:, :-1, ...]), dim=1)
     else:
         tensor = torch.cat((tensor[:, 1:, ...], zeropadding), dim=1)
+    return tensor
+
+
+def _is_local_path_like(model_name_or_path: Union[str, os.PathLike]) -> bool:
+    if isinstance(model_name_or_path, os.PathLike):
+        return True
+    path_str = str(model_name_or_path)
+    if not path_str or not path_str.strip() or any(ch.isspace() for ch in path_str):
+        return True
+    if len(path_str) >= 2 and path_str[0].isalpha() and path_str[1] == ":":
+        return True
+    if os.path.isabs(path_str) or os.path.splitdrive(path_str)[0]:
+        return True
+    if path_str.startswith((".", "~")):
+        return True
+    if "\\" in path_str or path_str.endswith("/") or path_str.count("/") > 1:
+        return True
+    return False
+
+
+def _resolve_model_source(
+    model_name_or_path: Union[str, os.PathLike],
+) -> Tuple[str, bool]:
+    if model_name_or_path is None:
+        raise ValueError("model_name_or_path must not be None.")
+    path_str = os.fspath(model_name_or_path)
+    expanded = os.path.expanduser(path_str)
+    if os.path.isdir(expanded):
+        return expanded, True
+    if os.path.exists(expanded):
+        raise FileNotFoundError(
+            f"Expected a model directory, got non-directory path: {model_name_or_path!r}."
+        )
+    if _is_local_path_like(model_name_or_path):
+        raise FileNotFoundError(f"Local model directory not found: {model_name_or_path!r}.")
+    return path_str, False
+
+
+def _resolve_checkpoint_file(source: str, filename: str, is_local_dir: bool) -> str:
+    if is_local_dir:
+        candidate = os.path.join(source, filename)
+        if not os.path.isfile(candidate):
+            raise FileNotFoundError(f"Checkpoint file not found: {candidate}")
+        return candidate
+    if hf_hub_download is None:
+        raise ImportError(
+            "huggingface_hub is required to download checkpoints from HuggingFace Hub."
+        )
+    return hf_hub_download(repo_id=source, filename=filename)
+
+
+def _has_tied_word_embeddings(source: str, is_local_dir: bool) -> bool:
+    try:
+        config_path = _resolve_checkpoint_file(source, "config.json", is_local_dir)
+    except _MISSING_FILE_EXCEPTIONS:
+        return False
+    with open(config_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+    if not isinstance(config, dict):
+        return False
+    if config.get("tie_word_embeddings") is True:
+        return True
+    text_config = config.get("text_config")
+    return isinstance(text_config, dict) and text_config.get("tie_word_embeddings") is True
+
+
+def _select_embed_weight_key(
+    available_keys: Iterable[str],
+    embed_weight_key: str,
+    source: str,
+    is_local_dir: bool,
+    context_label: str,
+) -> str:
+    key_set = set(available_keys)
+    if embed_weight_key != DEFAULT_EMBED_WEIGHT_KEY:
+        if embed_weight_key in key_set:
+            return embed_weight_key
+        raise KeyError(f"Embedding weight key {embed_weight_key!r} not found in {context_label}.")
+
+    for candidate_key in _VLM_EMBED_WEIGHT_FALLBACK_KEYS:
+        if candidate_key in key_set:
+            return candidate_key
+
+    if _TIED_LM_HEAD_WEIGHT_KEY in key_set and _has_tied_word_embeddings(source, is_local_dir):
+        return _TIED_LM_HEAD_WEIGHT_KEY
+
+    raise KeyError(
+        f"Embedding weight key {embed_weight_key!r} (and VLM fallbacks) "
+        f"not found in {context_label}."
+    )
+
+
+def _load_index_weight_map(index_path: str) -> Dict[str, str]:
+    with open(index_path, "r", encoding="utf-8") as f:
+        index_json = json.load(f)
+    if not isinstance(index_json, dict):
+        raise ValueError(f"Expected JSON object in index file {index_path}.")
+    if "weight_map" not in index_json:
+        raise KeyError(f"Missing 'weight_map' in index file {index_path}.")
+    weight_map = index_json["weight_map"]
+    if not isinstance(weight_map, dict):
+        raise ValueError(f"Expected 'weight_map' to be a JSON object in {index_path}.")
+    return weight_map
+
+
+def _validate_expected_shape(
+    expected_shape: Optional[Tuple[int, int]],
+) -> Optional[Tuple[int, int]]:
+    if expected_shape is None:
+        return None
+    normalized = tuple(expected_shape)
+    if len(normalized) != 2:
+        raise ValueError(f"expected_shape must be 2D, got {normalized}.")
+    return normalized
+
+
+def _validate_embed_shape(
+    shape: Tuple[int, ...],
+    key: str,
+    expected_shape: Optional[Tuple[int, int]],
+) -> None:
+    if len(shape) != 2:
+        raise ValueError(f"Expected 2D embedding weight for key {key!r}, got shape {shape}.")
+    if expected_shape is not None and shape != expected_shape:
+        raise ValueError(
+            f"Embedding weight shape mismatch for key {key!r}: "
+            f"got {shape}, expected {expected_shape}."
+        )
+
+
+def _read_slice_from_safetensors_handle(
+    handle: Any,
+    key: str,
+    expected_shape: Optional[Tuple[int, int]],
+) -> torch.Tensor:
+    tensor_slice = handle.get_slice(key)
+    shape = tuple(tensor_slice.get_shape())
+    _validate_embed_shape(shape, key, expected_shape)
+    return tensor_slice[:, : shape[1]].float()
+
+
+def _read_safetensors_embed_tensor(
+    safetensors_path: str,
+    key: str,
+    expected_shape: Optional[Tuple[int, int]],
+) -> torch.Tensor:
+    with safe_open(safetensors_path, framework="pt", device="cpu") as f:
+        if key not in f.keys():
+            raise KeyError(f"Embedding weight key {key!r} not found in {safetensors_path}.")
+        return _read_slice_from_safetensors_handle(f, key, expected_shape)
+
+
+def _extract_pytorch_embed_tensor(
+    weights: object,
+    key: str,
+    expected_shape: Optional[Tuple[int, int]],
+    context_label: str,
+) -> torch.Tensor:
+    if not isinstance(weights, Mapping):
+        raise ValueError(
+            f"Expected a state dict mapping in {context_label}, got {type(weights).__name__}."
+        )
+    if key not in weights:
+        raise KeyError(f"Embedding weight key {key!r} not found in {context_label}.")
+    tensor = weights[key]
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(
+            f"Expected torch.Tensor for key {key!r} in {context_label}, "
+            f"got {type(tensor).__name__}."
+        )
+    _validate_embed_shape(tuple(tensor.shape), key, expected_shape)
+    return tensor.float()
+
+
+def _validate_index_shard_name(shard_name: object, matched_key: str, index_path: str) -> str:
+    if not isinstance(shard_name, str) or not shard_name or not shard_name.strip():
+        raise ValueError(
+            f"Invalid shard path for key {matched_key!r} in {index_path}: {shard_name!r}."
+        )
+    normalized = shard_name.replace("\\", "/")
+    has_drive = bool(os.path.splitdrive(shard_name)[0]) or (
+        len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":"
+    )
+    if (
+        os.path.isabs(shard_name)
+        or normalized.startswith("/")
+        or has_drive
+        or ".." in os.path.normpath(normalized).replace("\\", "/").split("/")
+    ):
+        raise ValueError(
+            f"Unsafe shard path for key {matched_key!r} in {index_path}: {shard_name!r}."
+        )
+    return shard_name
+
+
+def _resolve_indexed_shard(
+    source: str,
+    index_filename: str,
+    embed_weight_key: str,
+    is_local_dir: bool,
+) -> Optional[Tuple[str, str]]:
+    try:
+        index_path = _resolve_checkpoint_file(source, index_filename, is_local_dir)
+    except _MISSING_FILE_EXCEPTIONS:
+        return None
+    weight_map = _load_index_weight_map(index_path)
+    matched_key = _select_embed_weight_key(
+        weight_map.keys(), embed_weight_key, source, is_local_dir, index_path
+    )
+    shard_name = _validate_index_shard_name(weight_map[matched_key], matched_key, index_path)
+    shard_path = _resolve_checkpoint_file(source, shard_name, is_local_dir)
+    return shard_path, matched_key
+
+
+def _load_embed_from_safetensors(
+    model_name_or_path: Union[str, os.PathLike],
+    embed_weight_key: str = DEFAULT_EMBED_WEIGHT_KEY,
+    expected_shape: Optional[Tuple[int, int]] = None,
+) -> Optional[torch.Tensor]:
+    normalized_shape = _validate_expected_shape(expected_shape)
+    source, is_local_dir = _resolve_model_source(model_name_or_path)
+
+    # 1. Sharded safetensors index
+    indexed = _resolve_indexed_shard(
+        source, "model.safetensors.index.json", embed_weight_key, is_local_dir
+    )
+    if indexed is not None:
+        shard_path, matched_key = indexed
+        return _read_safetensors_embed_tensor(shard_path, matched_key, normalized_shape)
+
+    # 2. Single-shard model.safetensors
+    try:
+        single_path = _resolve_checkpoint_file(source, "model.safetensors", is_local_dir)
+    except _MISSING_FILE_EXCEPTIONS:
+        single_path = None
+    if single_path is not None:
+        with safe_open(single_path, framework="pt", device="cpu") as f:
+            matched_key = _select_embed_weight_key(
+                f.keys(), embed_weight_key, source, is_local_dir, single_path
+            )
+            return _read_slice_from_safetensors_handle(f, matched_key, normalized_shape)
+
+    # 3. Header-scanned local *.safetensors shards without index
+    if is_local_dir:
+        shard_files = sorted(
+            os.path.join(source, entry)
+            for entry in os.listdir(source)
+            if entry.endswith(".safetensors")
+            and entry != "model.safetensors"
+            and os.path.isfile(os.path.join(source, entry))
+        )
+        if shard_files:
+            key_to_shard: Dict[str, str] = {}
+            for shard_path in shard_files:
+                with safe_open(shard_path, framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        key_to_shard.setdefault(key, shard_path)
+            matched_key = _select_embed_weight_key(
+                key_to_shard.keys(), embed_weight_key, source, is_local_dir, source
+            )
+            return _read_safetensors_embed_tensor(
+                key_to_shard[matched_key], matched_key, normalized_shape
+            )
+
+    return None
+
+
+def _load_embed_from_pytorch_bin(
+    model_name_or_path: Union[str, os.PathLike],
+    embed_weight_key: str = DEFAULT_EMBED_WEIGHT_KEY,
+    expected_shape: Optional[Tuple[int, int]] = None,
+) -> Optional[torch.Tensor]:
+    normalized_shape = _validate_expected_shape(expected_shape)
+    source, is_local_dir = _resolve_model_source(model_name_or_path)
+
+    # 4. Sharded pytorch_model.bin index
+    indexed = _resolve_indexed_shard(
+        source, "pytorch_model.bin.index.json", embed_weight_key, is_local_dir
+    )
+    if indexed is not None:
+        shard_path, matched_key = indexed
+        weights = torch.load(shard_path, map_location="cpu", weights_only=True)
+        return _extract_pytorch_embed_tensor(weights, matched_key, normalized_shape, shard_path)
+
+    # 5. Single-shard pytorch_model.bin
+    try:
+        single_path = _resolve_checkpoint_file(source, "pytorch_model.bin", is_local_dir)
+    except _MISSING_FILE_EXCEPTIONS:
+        single_path = None
+    if single_path is not None:
+        weights = torch.load(single_path, map_location="cpu", weights_only=True)
+        if not isinstance(weights, Mapping):
+            raise ValueError(
+                f"Expected a state dict mapping in {single_path}, got {type(weights).__name__}."
+            )
+        matched_key = _select_embed_weight_key(
+            weights.keys(), embed_weight_key, source, is_local_dir, single_path
+        )
+        return _extract_pytorch_embed_tensor(weights, matched_key, normalized_shape, single_path)
+
+    return None
+
+
+def load_embed_weights_from_pretrained(
+    model_name_or_path: Union[str, os.PathLike],
+    embed_weight_key: str = DEFAULT_EMBED_WEIGHT_KEY,
+    expected_shape: Optional[Tuple[int, int]] = None,
+) -> torch.Tensor:
+    """Load 2D token embedding weights from local or HuggingFace Hub checkpoints.
+
+    Probes checkpoint formats in strict order:
+    ``model.safetensors.index.json`` -> ``model.safetensors`` ->
+    header-scanned ``*.safetensors`` -> ``pytorch_model.bin.index.json`` ->
+    ``pytorch_model.bin``.
+    """
+    tensor = _load_embed_from_safetensors(
+        model_name_or_path,
+        embed_weight_key=embed_weight_key,
+        expected_shape=expected_shape,
+    )
+    if tensor is None:
+        tensor = _load_embed_from_pytorch_bin(
+            model_name_or_path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=expected_shape,
+        )
+    if tensor is None:
+        raise FileNotFoundError(
+            f"Could not find embedding weights in {model_name_or_path!r}. "
+            "Expected safetensors or pytorch_model.bin checkpoint files."
+        )
     return tensor

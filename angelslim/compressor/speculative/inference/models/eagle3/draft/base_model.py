@@ -12,16 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import math
-import os
 from abc import ABC
 from typing import Any, Optional, Tuple
 
 import torch
-from huggingface_hub import hf_hub_download
-from safetensors import safe_open
 from torch import Tensor, nn
+
+from .....utils.util import (
+    DEFAULT_EMBED_WEIGHT_KEY,
+    _load_embed_from_pytorch_bin,
+    _load_embed_from_safetensors,
+    load_embed_weights_from_pretrained,
+)
 
 
 class BaseEagle3Drafter(nn.Module, ABC):
@@ -100,53 +103,53 @@ class BaseEagle3Drafter(nn.Module, ABC):
         for param in self.embed_tokens.parameters():
             param.requires_grad = False
 
-    def load_embed(self, path: str) -> None:
+    def load_embed(
+        self,
+        path: str,
+        embed_weight_key: str = DEFAULT_EMBED_WEIGHT_KEY,
+    ) -> None:
         """Load token embeddings from either safetensors or pytorch format."""
-        try:
-            # First try safetensors format
-            self._load_safetensors_embed(path)
-        except Exception:
-            # Fall back to pytorch format
-            self._load_pytorch_embed(path)
+        tensor = load_embed_weights_from_pretrained(
+            path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=self.embed_tokens.weight.shape,
+        )
+        with torch.no_grad():
+            self.embed_tokens.weight.copy_(tensor)
 
-    def _load_safetensors_embed(self, path: str) -> None:
+    def _load_safetensors_embed(
+        self,
+        path: str,
+        embed_weight_key: str = DEFAULT_EMBED_WEIGHT_KEY,
+    ) -> None:
         """Load embeddings from safetensors format."""
-        index_json_path = os.path.join(path, "model.safetensors.index.json")
-        if not os.path.exists(index_json_path):
-            index_json_path = hf_hub_download(path, "model.safetensors.index.json")
+        tensor = _load_embed_from_safetensors(
+            path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=self.embed_tokens.weight.shape,
+        )
+        if tensor is None:
+            raise FileNotFoundError(f"Could not find safetensors embedding weights in {path!r}.")
+        with torch.no_grad():
+            self.embed_tokens.weight.copy_(tensor)
 
-        with open(index_json_path, "r") as f:
-            index_json = json.loads(f.read())
-            emb_path = index_json["weight_map"]["model.embed_tokens.weight"]
-
-        local_emb_path = os.path.join(path, emb_path)
-        if not os.path.exists(local_emb_path):
-            local_emb_path = hf_hub_download(path, emb_path)
-
-        with safe_open(local_emb_path, framework="pt", device="cpu") as f:
-            tensor_slice = f.get_slice("model.embed_tokens.weight")
-            _, hidden_dim = tensor_slice.get_shape()
-            tensor = tensor_slice[:, :hidden_dim].float()
-
-        self.embed_tokens.weight.data = tensor
-
-    def _load_pytorch_embed(self, path: str) -> None:
+    def _load_pytorch_embed(
+        self,
+        path: str,
+        embed_weight_key: str = DEFAULT_EMBED_WEIGHT_KEY,
+    ) -> None:
         """Load embeddings from pytorch format."""
-        index_json_path = os.path.join(path, "pytorch_model.bin.index.json")
-        if not os.path.exists(index_json_path):
-            index_json_path = hf_hub_download(path, "pytorch_model.bin.index.json")
-
-        with open(index_json_path, "r") as f:
-            index_json = json.loads(f.read())
-            emb_path = index_json["weight_map"]["model.embed_tokens.weight"]
-
-        local_emb_path = os.path.join(path, emb_path)
-        if not os.path.exists(local_emb_path):
-            local_emb_path = hf_hub_download(path, emb_path)
-
-        weights = torch.load(local_emb_path)
-        tensor = weights["model.embed_tokens.weight"].float()
-        self.embed_tokens.weight.data = tensor
+        tensor = _load_embed_from_pytorch_bin(
+            path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=self.embed_tokens.weight.shape,
+        )
+        if tensor is None:
+            raise FileNotFoundError(
+                f"Could not find pytorch_model.bin embedding weights in {path!r}."
+            )
+        with torch.no_grad():
+            self.embed_tokens.weight.copy_(tensor)
 
     def init_tree(self) -> None:
         """Initialize tree structures for speculative decoding."""
