@@ -95,10 +95,9 @@ class TextDataset(BaseDataset):
         table = pq.read_table(data_path)
         df = table.to_pandas()
 
-        # Handle sample limits
-        total_samples = min(num_samples, len(df)) if num_samples > 0 else len(df)
-
-        for i in range(total_samples):
+        for i in range(len(df)):
+            if num_samples > 0 and len(self.data) >= num_samples:
+                break
             text = df["text"].iloc[i]
             model_inputs = self.processor(
                 [text],
@@ -167,6 +166,8 @@ class TextDataset(BaseDataset):
                     labels = input_ids.clone()
                     # Mask padding tokens; HF CausalLM shifts labels itself.
                     labels[attention_mask == 0] = -100
+                    if not (labels != -100).any():
+                        continue
                     self.data.append(
                         {
                             "input_ids": input_ids.to(self.device),
