@@ -17,9 +17,9 @@ import json
 import os
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Dict, Optional
+from statistics import fmean
+from typing import Any, Dict, Iterator, Optional
 
-import numpy as np
 from transformers import AutoTokenizer
 
 from angelslim.utils.lazy_imports import fastchat, ray
@@ -30,6 +30,34 @@ from .generate_baseline_answer import get_tts_audios as get_tts_baseline_audios
 from .generate_eagle_answer import get_model_answers as get_eagle_answers
 from .generate_eagle_answer import get_tts_answers as get_tts_eagle_answers
 from .generate_eagle_answer import get_tts_audios as get_tts_eagle_audios
+
+
+def _choices(path: str) -> Iterator[Dict[str, Any]]:
+    with open(path, encoding="utf-8") as answers:
+        for line in answers:
+            yield from json.loads(line)["choices"]
+
+
+def _mean_choice_speed(path: str, legacy_model_path: Optional[str] = None) -> float:
+    """Average the generation rates of all choices, pooling turns within a choice."""
+    tokenizer = None
+    speeds = []
+    for choice in _choices(path):
+        if "new_tokens" in choice:
+            tokens = sum(choice["new_tokens"])
+        elif legacy_model_path is not None:
+            # Older baseline files only retain the decoded text. Use the old
+            # estimate there, since decoding can strip stop and special tokens.
+            if tokenizer is None:
+                tokenizer = AutoTokenizer.from_pretrained(legacy_model_path)
+            tokens = sum(len(tokenizer(turn).input_ids) - 1 for turn in choice["turns"])
+        else:
+            raise ValueError(f"Missing generated token counts in {path}")
+        elapsed = sum(choice["wall_time"])
+        if elapsed <= 0:
+            raise ValueError(f"Expected positive generation time in {path}")
+        speeds.append(tokens / elapsed)
+    return fmean(speeds)
 
 
 class BenchmarkMode(Enum):
@@ -252,56 +280,16 @@ class BenchmarkEngine:
         Returns:
             Average acceptance length
         """
-        with open(input_file, "r") as f:
-            lines = f.readlines()
-
-        print(f"Number of samples: {len(lines)}")
-        avg_accept_length = 0.0
-
-        for line in lines:
-            data = json.loads(line)
-            accept_lengths = data["choices"][0]["accept_length"]
-            avg_accept_length += sum(accept_lengths) / len(accept_lengths) + 1
-
-        avg_accept_length /= len(lines)
-        return avg_accept_length
+        return fmean(fmean(choice["accept_length"]) + 1 for choice in _choices(input_file))
 
     def _calculate_speedup_ratio(
         self, model_path: str, baseline_json: str, eagle_json: str
     ) -> float:
-        """
-        Calculate speedup ratio between baseline and speculative decoding.
-
-        Args:
-            model_path: Path to HuggingFace model for tokenization
-            baseline_json: Path to baseline benchmark results
-            eagle_json: Path to speculative decoding benchmark results
-
-        Returns:
-            Speedup ratio (eagle speed / baseline speed)
-        """
-        tokenizer = AutoTokenizer.from_pretrained(model_path)
-
-        # Process speculative decoding results
-        eagle_speeds = []
-        with open(eagle_json, "r", encoding="utf-8") as file:
-            for line in file:
-                data = json.loads(line)
-                tokens = sum(data["choices"][0]["new_tokens"])
-                times = sum(data["choices"][0]["wall_time"])
-                eagle_speeds.append(tokens / times)
-
-        # Process baseline results
-        baseline_speeds = []
-        with open(baseline_json, "r", encoding="utf-8") as file:
-            for line in file:
-                data = json.loads(line)
-                answers = data["choices"][0]["turns"]
-                tokens = sum(len(tokenizer(ans).input_ids) - 1 for ans in answers)
-                times = sum(data["choices"][0]["wall_time"])
-                baseline_speeds.append(tokens / times)
-
-        return np.array(eagle_speeds).mean() / np.array(baseline_speeds).mean()
+        """Compare recorded token rates, loading a tokenizer only for older baselines."""
+        baseline_speed = _mean_choice_speed(baseline_json, legacy_model_path=model_path)
+        if baseline_speed <= 0:
+            raise ValueError("Cannot calculate speedup with a zero baseline token rate")
+        return _mean_choice_speed(eagle_json) / baseline_speed
 
     def _create_args_namespace(self, mode: str) -> argparse.Namespace:
         """Create argparse.Namespace from config for compatibility"""
