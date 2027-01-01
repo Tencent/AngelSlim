@@ -12,16 +12,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import json
 import os
 from abc import ABC, abstractmethod
 from collections import Counter
 
 import torch
-from huggingface_hub import snapshot_download
-from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from ....utils.util import (
+    DEFAULT_EMBED_WEIGHT_KEY,
+    _load_embed_from_pytorch_bin,
+    _load_embed_from_safetensors,
+    load_embed_weights_from_pretrained,
+)
 from ...data.data_utils import process_token_dict_to_mappings
 from ..model_utils import expand_mask, make_causal_mask
 
@@ -79,7 +82,11 @@ class Eagle3BaseDraftModel(PreTrainedModel, ABC):
 
         return combined_attention_mask
 
-    def load_embed_weights(self, target_model_name_or_path, embed_weight_key):
+    def load_embed_weights(
+        self,
+        target_model_name_or_path,
+        embed_weight_key=DEFAULT_EMBED_WEIGHT_KEY,
+    ):
         """
         Load embedding weights from pretrained model.
 
@@ -88,79 +95,33 @@ class Eagle3BaseDraftModel(PreTrainedModel, ABC):
             HuggingFace model identifier (e.g., 'Qwen/Qwen2-7B')
             embed_weight_key: Key for the embedding weights in the model file
         """
-        # Handle HuggingFace model identifier
-        if not os.path.exists(target_model_name_or_path):
-            # print(f"Downloading model from HuggingFace: {target_model_name_or_path}")
-            target_model_name_or_path = snapshot_download(repo_id=target_model_name_or_path)
-
-        # Try loading embedding weights
-        tensor = self._load_from_safetensors(target_model_name_or_path, embed_weight_key)
-        if tensor is None:
-            tensor = self._load_from_pytorch_bin(target_model_name_or_path, embed_weight_key)
-
-        if tensor is None:
-            raise FileNotFoundError(
-                f"Could not find embedding weights in {target_model_name_or_path}. "
-                "Expected either safetensors or pytorch_model.bin format."
-            )
-
+        tensor = load_embed_weights_from_pretrained(
+            target_model_name_or_path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=self.embed_tokens.weight.shape,
+        )
         with torch.no_grad():
             self.embed_tokens.weight.copy_(tensor)
 
-    def _load_from_safetensors(self, model_path, embed_weight_key="model.embed_tokens.weight"):
+    def _load_from_safetensors(self, model_path, embed_weight_key=DEFAULT_EMBED_WEIGHT_KEY):
         """Load embedding weights from safetensors format."""
-        try:
-            try:
-                index_file = os.path.join(model_path, "model.safetensors.index.json")
-                if not os.path.exists(index_file):
-                    raise KeyError("no model.safetensors.index.json !")
-                with open(index_file, "r") as f:
-                    index_json = json.load(f)
-                if embed_weight_key in index_json["weight_map"]:
-                    emb_path = index_json["weight_map"][embed_weight_key]
-                else:
-                    raise KeyError("Embedding weights key not found in index.")
-                safetensors_file = os.path.join(model_path, emb_path)
-            except Exception:
-                safetensors_file = os.path.join(model_path, "model.safetensors")
+        embed_tokens = getattr(self, "embed_tokens", None)
+        expected_shape = embed_tokens.weight.shape if embed_tokens is not None else None
+        return _load_embed_from_safetensors(
+            model_path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=expected_shape,
+        )
 
-            with safe_open(safetensors_file, framework="pt", device="cpu") as f:
-                tensor_slice = f.get_slice(embed_weight_key)
-                _, hidden_dim = tensor_slice.get_shape()
-                tensor = tensor_slice[:, :hidden_dim].float()
-
-            return tensor
-        except Exception as e:
-            print(f"Failed to load from safetensors: {e}")
-            return None
-
-    def _load_from_pytorch_bin(self, model_path, embed_weight_key="model.embed_tokens.weight"):
+    def _load_from_pytorch_bin(self, model_path, embed_weight_key=DEFAULT_EMBED_WEIGHT_KEY):
         """Load embedding weights from pytorch_model.bin format."""
-        try:
-            try:
-                index_file = os.path.join(model_path, "pytorch_model.bin.index.json")
-                if not os.path.exists(index_file):
-                    raise KeyError("no pytorch_model.bin.index.json !")
-                with open(index_file, "r") as f:
-                    index_json = json.load(f)
-
-                if embed_weight_key in index_json["weight_map"]:
-                    emb_path = index_json["weight_map"][embed_weight_key]
-                else:
-                    raise KeyError("Embedding weights key not found in index.")
-
-                bin_file = os.path.join(model_path, emb_path)
-
-            except Exception:
-                bin_file = os.path.join(model_path, "pytorch_model.bin")
-
-            weights = torch.load(bin_file, map_location="cpu")
-            tensor = weights[embed_weight_key].float()
-
-            return tensor
-        except Exception as e:
-            print(f"Failed to load from pytorch_model.bin: {e}")
-            return None
+        embed_tokens = getattr(self, "embed_tokens", None)
+        expected_shape = embed_tokens.weight.shape if embed_tokens is not None else None
+        return _load_embed_from_pytorch_bin(
+            model_path,
+            embed_weight_key=embed_weight_key,
+            expected_shape=expected_shape,
+        )
 
     def build_vocab_mapping(self, dataset, cache_path):
         """
