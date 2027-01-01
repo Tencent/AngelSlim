@@ -351,6 +351,7 @@ class OnlineVLMDatasetBuilder(OnlineDatasetBuilder):
 
             # Step 2 & 3: If images exist, get dimensions and compute token count per image
             image_token = getattr(self.tokenizer, "image_token", "<|image_pad|>")
+            num_image_tokens = 0
             if image_paths and hasattr(self.tokenizer, "image_processor"):
                 image_processor = self.tokenizer.image_processor
                 merge_size = getattr(image_processor, "merge_size", 2)
@@ -372,6 +373,7 @@ class OnlineVLMDatasetBuilder(OnlineDatasetBuilder):
                         height, width, patches_kwargs
                     )
                     num_tokens = num_patches // (merge_size**2)
+                    num_image_tokens += num_tokens
                     # Replace a single <|image_pad|> with num_tokens <|image_pad|> tokens
                     text = text.replace(image_token, "<|placeholder|>" * num_tokens, 1)
                 text = text.replace("<|placeholder|>", image_token)
@@ -389,6 +391,17 @@ class OnlineVLMDatasetBuilder(OnlineDatasetBuilder):
 
             input_ids = encoding["input_ids"]
             offsets = encoding["offset_mapping"]
+
+            # The collator still loads the whole image, so the target model would fail
+            # when truncation has cut some of its tokens.
+            image_token_id = self.tokenizer.tokenizer.convert_tokens_to_ids(image_token)
+            if (input_ids == image_token_id).sum() < num_image_tokens:
+                rank0_print(
+                    f"Skipping conversation: its images need {num_image_tokens} tokens and do "
+                    f"not fit into max_length={self.max_length}. Raise model_max_length or set "
+                    f"MAX_PIXELS to keep it."
+                )
+                return None
 
             conversation = self.tokenizer.tokenizer.decode(input_ids[0], skip_special_tokens=False)
 
