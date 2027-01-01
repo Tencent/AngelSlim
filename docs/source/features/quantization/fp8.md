@@ -63,7 +63,7 @@ dataset:
 - `num_samples`：校准最大样本个数。
 - `batch_size`：校准批量大小。
 
-支持数据格式详见[数据准备文档](../design/prepare_dataset.md)。
+支持数据格式详见[数据准备文档](../../design/prepare_dataset.md)。
 
 
 ## 产出模型
