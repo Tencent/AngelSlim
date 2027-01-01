@@ -84,6 +84,27 @@ def vllm_stubs(monkeypatch):
     monkeypatch.setattr(hooks, "patch_image_embeds", lambda _m: "embeds off")
 
 
+@pytest.mark.parametrize("factory_present", [True, False])
+def test_find_moe_layers_uses_routed_experts_when_fused_moe_is_not_a_class(
+    monkeypatch, factory_present
+):
+    prefix = "vllm.model_executor.layers.fused_moe"
+    layer = sys.modules[prefix + ".layer"]
+    if factory_present:
+        monkeypatch.setattr(layer, "FusedMoE", lambda: _FakeFusedMoE())
+    else:
+        monkeypatch.delattr(layer, "FusedMoE")
+    routed = types.ModuleType(prefix + ".routed_experts")
+    routed.RoutedExperts = _FakeFusedMoE
+    monkeypatch.setitem(sys.modules, routed.__name__, routed)
+
+    model = _ToyModel(with_moe=False)
+    assert hooks.find_moe_layers(model) == {}
+    model.experts = torch.nn.Module()
+    model.experts.routed_experts = _FakeFusedMoE()
+    assert hooks.find_moe_layers(model) == {"experts": model.experts.routed_experts}
+
+
 def test_setup_activation_hooks_registers_linear_and_moe_stats():
     model = _ToyModel(with_attention=False, with_moe=True)
     hooks.setup_activation_hooks(model, kv_granularity="none")
@@ -196,6 +217,11 @@ def test_cli_worker_callables_are_not_defined_in_the_entry_point():
 
 def test_moe_hook_feeds_both_stages_to_the_stats(monkeypatch):
     monkeypatch.setenv("VLLM_MOE_COLLECT_STATS", "1")
+    monkeypatch.setattr(hooks, "_observers", [])
+    observed = {}
+    hooks.register_observer(
+        lambda stage, *args: observed.update({stage: args[-1]}), with_weights=True
+    )
     model = torch.nn.Module()
     model.experts = _FakeFusedMoE()  # collectors only record layers named "*experts*"
     hooks.setup_activation_hooks(model, kv_granularity="none")
@@ -203,7 +229,9 @@ def test_moe_hook_feeds_both_stages_to_the_stats(monkeypatch):
     w1 = model.experts.w13_weight
     x = torch.tensor([[1.0, -2.0], [3.0, 0.5]])
     topk = torch.tensor([[0], [1]])
-    _FakeTritonExperts().apply(None, x, w1, None, None, topk, None, -1)
+    weights = torch.tensor([[0.9], [0.7]])
+    _FakeTritonExperts().apply(None, x, w1, None, weights, topk, None, -1)
+    assert observed == {"gate_up_proj": weights, "down_proj": weights}
 
     stats = model._moe_activation_stats
     assert stats["experts.gate_up_proj"]["max"].item() == 3.0
@@ -250,3 +278,62 @@ def test_smooth_moe_observer_collects_down_proj(monkeypatch):
 
     assert torch.equal(stats["experts.0.down_proj"]["absmax"], torch.tensor([2.0, 4.0]))
     assert torch.equal(stats["experts.1.down_proj"]["absmax"], torch.tensor([6.0, 1.0]))
+
+
+def test_offline_routed_inputs_and_tp_compensation(monkeypatch):
+    from angelslim.compressor.transform import moe_transforms
+    from angelslim.compressor.transform.smooth.vllm.hooks import (
+        remove_smooth_hooks,
+        setup_smooth_hooks,
+    )
+
+    class Experts:
+        def activation(self, activation, output, value):
+            output.copy_(value * 2)
+
+    class Method:
+        moe_kernel = types.SimpleNamespace(fused_experts=Experts())
+
+        def apply(self, layer, x, topk_weights, topk_ids):
+            rows = x.repeat_interleave(topk_ids.size(1), dim=0)
+            out = torch.empty_like(rows)
+            self.moe_kernel.fused_experts.activation(None, out, rows)
+            return out
+
+    monkeypatch.setattr(triton_moe_stub, "TritonExperts", Experts)
+    model = torch.nn.Module()
+    model.model = torch.nn.Module()
+    model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+    model.model.layers[0].mlp = mlp = torch.nn.Module()
+    mlp.experts = torch.nn.Module()
+    mlp.experts.routed_experts = layer = torch.nn.Module()
+    layer.quant_method = method = Method()
+    layer.w13_weight, layer.w2_weight = torch.empty(2, 4, 2), torch.empty(2, 2, 2)
+    layer.moe_config = types.SimpleNamespace(tp_size=2, tp_rank=1, ep_size=1)
+    gate, down = (f"model.layers.0.mlp.experts.{stage}" for stage in ("gate_up_proj", "down_proj"))
+    x = torch.tensor([[0.0, 2.0], [1.0, 9.0], [2.0, 4.0]])
+    ids = torch.tensor([[0, -1], [-1, -1], [1, 0]])
+    weights = torch.tensor([[1.0, 0.0], [0.0, 0.0], [0.3, 0.7]])
+    setup_smooth_hooks(model, model_name="hy4", stat_names=[gate, down], replay_names=[gate])
+    method.apply(layer, x, weights, ids)
+    samples = model._offline_smooth_samples
+    assert model._offline_smooth_stats[down]["tokens"] == 3
+    assert torch.equal(model._offline_smooth_stats[down]["absmax"], torch.tensor([4.0, 8.0]))
+    order = samples[gate][:, 0].long()
+    assert sorted(order.tolist()) == [0, 2]
+    assert torch.equal(samples[gate + ".topk_ids"], ids[order])
+    assert torch.equal(samples[gate + ".topk_weights"], weights[order])
+    remove_smooth_hooks(model, model_name="hy4")
+    assert "apply" not in vars(method) and "activation" not in vars(
+        method.moe_kernel.fused_experts
+    )
+
+    matrix = torch.eye(2)
+    transforms = {gate: matrix[None] * 3, down: torch.stack((matrix, matrix.flip(0)))}
+    layer.moe_config.ep_size = 2
+    with pytest.raises(RuntimeError, match="pure TP"):
+        moe_transforms.install_moe(model, transforms)
+    layer.moe_config.ep_size = 1
+    assert moe_transforms.install_moe(model, transforms) == 2
+    actual = method.apply(layer, x, weights, ids)
+    assert torch.equal(actual, x.flip(1).repeat_interleave(2, dim=0) * 6)

@@ -113,7 +113,7 @@ class _MX:
 
 
 class MXFP4(_MX):
-    """W4A16 MXFP4 (compressed-tensors ``mxfp4-pack-quantized``): packed E2M1 + uint8 exponent."""
+    """Packed E2M1 weights with optional dynamic MXFP8 activations."""
 
     name = "mxfp4"
     bits = 4
@@ -121,9 +121,21 @@ class MXFP4(_MX):
     cs_format = "mxfp4-pack-quantized"
     code_dtype = torch.uint8
 
+    def __init__(self, group_size=GROUP, act="none"):
+        super().__init__(group_size)
+        if act not in ("none", "mxfp8"):
+            raise ValueError(f"mxfp4 act must be none or mxfp8, got {act}")
+        self.act = act
+
     def cs_scheme(self):
-        return {"weights": {**self._args(), "dynamic": False}, "input_activations": None,
-                "output_activations": None}  # fmt: skip
+        args = self._args()
+        return {
+            "weights": {**args, "dynamic": False},
+            "input_activations": (
+                {**args, "num_bits": 8, "dynamic": True} if self.act == "mxfp8" else None
+            ),
+            "output_activations": None,
+        }
 
     def _scale(self, amax):
         scale = torch.pow(2.0, torch.ceil(torch.log2((amax / 6.0).clamp_min(1e-30))))

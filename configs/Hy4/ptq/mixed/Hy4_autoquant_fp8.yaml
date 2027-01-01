@@ -1,0 +1,33 @@
+# HYV4VLForConditionalGeneration text trunk only. Both groups use data-free RTN.
+# For GPTQ add dataset and compression.calibrate as described in the AutoQuant guide.
+global:
+  save_path: /path/to/checkpoints/grid
+model:
+  name: hy4
+  model_path: /path/to/bf16
+compression:
+  name: PTQWeightOnly
+  quantization:
+    name: mixed
+    save_name: compressed-tensors
+    algorithm: rtn
+    num_workers: 8
+    config_groups:
+      linear_mxfp8:
+        format: mxfp8
+        targets:
+          - 're:model\.layers\.(?!0\.)\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$'
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj)$'
+      moe_fp8:
+        format: fp8_block
+        block_size: [128, 128]
+        alpha_list: [0.95, 1.0, 1.05]
+        targets:
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)$'
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$'
+    ignore_layers:
+      - 're:model\.layers\.0\..*'
+      - 're:.*lm_head$'
+      - 're:.*shared_head\.head$'
+      - 're:^(?:visual|vit)\.'
+      - 're:^model\.(?:mtp_layers|dfly_layers)\.'

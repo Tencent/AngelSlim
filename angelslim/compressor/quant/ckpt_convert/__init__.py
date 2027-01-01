@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import re
 import subprocess
@@ -48,6 +49,8 @@ class ConvertSpec:
     skip_unquantized_source: bool = False  # FP8 source: keep its BF16 modules unquantized
     smooth_plan: Optional[str] = None
     smooth_modules: Optional[Union[str, List[str]]] = None
+    r1_block_size: int = 128
+    disable_mtp: bool = False
 
     @property
     def legacy(self):
@@ -57,7 +60,7 @@ class ConvertSpec:
 
 
 def smooth_options(quant, options=None, model_name=""):
-    """Algorithm chains enable Smooth; legacy enabled/profile remains supported."""
+    """Local transforms share the existing offline Smooth collector and plan."""
     from .convert import build_groups
 
     groups = (
@@ -65,10 +68,10 @@ def smooth_options(quant, options=None, model_name=""):
         if quant.get("name") == "mixed"
         else []
     )
-    chained = any(g.smooth for g in groups)
+    chained = any(g.needs_plan for g in groups)
     options = dict(options or {})
     if chained and options.get("enabled") is False:
-        raise ValueError("algorithm includes smooth but smooth.enabled is false")
+        raise ValueError("algorithm requires a transform plan but smooth.enabled is false")
     if not options.get("enabled", chained):
         return None
     from ...transform.smooth.struct import resolve_model_name
@@ -94,8 +97,8 @@ def smoothing_options(config):
     )
 
 
-def hessian_modules(spec):
-    """Collect only GPTQ targets, with the collector's fused/runtime names."""
+def hessian_modules(spec, *, include_act_stats=False):
+    """Collect GPTQ targets and, if sharing hooks, RTN targets that need input scales."""
     from ..modules.gptq.hessian_store import _FUSED
     from .convert import Layout, Router, build_groups, ckpt_keys, module_name
 
@@ -104,7 +107,9 @@ def hessian_modules(spec):
     for key in ckpt_keys(spec.model_path):
         name = module_name(key)
         group = router.route(name)
-        if group is None or group.algorithm != "gptq":
+        if group is None or not (
+            group.algorithm == "gptq" or (include_act_stats and group.fmt.needs_act_stats)
+        ):
             continue
         runtime = layout.runtime_name(name)
         parent, _, leaf = runtime.rpartition(".")
@@ -118,7 +123,7 @@ def hessian_modules(spec):
     return r"^(?:language_model\.)?(?:" + "|".join(sorted(names)) + r")$" if names else r"(?!)"
 
 
-def run_smoothing(config, config_path):
+def run_smoothing(config, config_path, *, model_check=None):
     options = smoothing_options(config)
     if not options:
         return
@@ -137,6 +142,7 @@ def run_smoothing(config, config_path):
             config.model_config.model_path,
             "--output-dir",
             config.global_config.save_path,
+            *(["--model-check", model_check] if model_check else []),
         ],
         check=True,
         env=env,
@@ -173,6 +179,13 @@ def needs_hessian(quant):
     return any(g.algorithm == "gptq" for g in groups)
 
 
+def needs_moe_stats(config_groups):
+    """Only schemes consuming expert input scales require MoE statistics."""
+    from .formats import FORMATS
+
+    return any(FORMATS[g["format"]].needs_act_stats for g in config_groups.values())
+
+
 def spec_from_config(config):
     quant = config.compression_config.quantization
     calib = config.compression_config.calibrate
@@ -190,8 +203,23 @@ def spec_from_config(config):
     from .export import get_save_format
 
     save = get_save_format(quant.save_name)
-    save.check(build_groups(quant.config_groups, quant.algorithm, quant.gptq, save.legacy))
+    groups = build_groups(quant.config_groups, quant.algorithm, quant.gptq, save.legacy)
+    save.check(groups)
     smooth = smoothing_options(config)
+    args = (calib.args or {}) if calib else {}
+    r1 = args.get("r1_rot", {})
+    if not isinstance(r1, dict) or r1.keys() - {"block_size", "disable_mtp"}:
+        raise ValueError("calibrate.args.r1_rot accepts block_size and disable_mtp")
+    if any(g.transform == "r1_rot" for g in groups):
+        if smooth:
+            raise ValueError("r1_rot cannot be combined with an offline transform plan")
+    elif r1:
+        raise ValueError("r1_rot options require a group with algorithm [r1_rot, rtn/gptq]")
+    disable_mtp = r1.get("disable_mtp", False)
+    if type(disable_mtp) is not bool or (
+        disable_mtp and (args.get("enable_mtp") or quant.mtp_file)
+    ):
+        raise ValueError("disable_mtp must be a boolean and cannot override explicit MTP inputs")
     spec = ConvertSpec(
         model_path=model_path,
         save_path=save_path,
@@ -214,30 +242,62 @@ def spec_from_config(config):
             else None
         ),
         smooth_modules=smooth.get("modules") if smooth else None,
+        r1_block_size=r1.get("block_size", 128),
+        disable_mtp=disable_mtp,
     )
     return spec
 
 
-def run_calibration(config, config_path):
+def run_calibration(config, config_path, *, model_check=None, fit_plan=True):
     """Stage 1: one vLLM forward collecting MoE absmax, plus Hessians when GPTQ needs them.
-    GPTQ runs vllm_calib.hessian_collect, RTN the lighter vllm_calib.calibrate."""
+    GPTQ runs vllm_calib.hessian_collect, RTN the lighter vllm_calib.calibrate.
+    The launcher can supply a trusted ``module:function`` check, never taken from YAML."""
     calib = config.compression_config.calibrate
     if calib is None or calib.backend != "vllm":
         print("calib stage: no compression.calibrate with backend vllm, skipping")
         return
+    quant = config.compression_config.quantization
+    if (
+        not quant
+        or quant.name != "mixed"
+        or needs_hessian(quant)
+        or needs_moe_stats(quant.config_groups)
+        or not smoothing_options(config)
+    ):
+        _collect_statistics(config, config_path, model_check)
+    if fit_plan:
+        run_smoothing(config, config_path, model_check=model_check)
+
+
+def _collect_statistics(config, config_path, model_check):
+    calib = config.compression_config.calibrate
     dirs = default_run_dirs(config.global_config.save_path)
     stats_dir = calib.stats_dir or dirs["stats_dir"]
-    hessian_dir = calib.hessian_dir or (
-        dirs["hessian_dir"] if needs_hessian(config.compression_config.quantization) else None
-    )
+    quant = config.compression_config.quantization
+    hessian_dir = calib.hessian_dir or (dirs["hessian_dir"] if needs_hessian(quant) else None)
     embeds = (calib.args or {}).get("image_embeds_dir") or dirs["image_embeds_dir"]
+    # Dense GPTQ needs H, but cannot produce expert statistics. Keep the
+    # explicitly requested calibration-only path independent of conversion.
+    collect_moe = (
+        not hessian_dir
+        or not quant
+        or quant.name != "mixed"
+        or needs_moe_stats(quant.config_groups)
+    )
     outputs = [os.path.join(hessian_dir, "hessian_meta.json")] if hessian_dir else []
-    outputs.append(os.path.join(stats_dir, "moe_expert_stats.json"))
-    if (calib.args or {}).get("enable_mtp"):
-        outputs.append(os.path.join(stats_dir, "mtp_moe_expert_stats.json"))
+    if collect_moe:
+        outputs.append(os.path.join(stats_dir, "moe_expert_stats.json"))
+        if (calib.args or {}).get("enable_mtp"):
+            outputs.append(os.path.join(stats_dir, "mtp_moe_expert_stats.json"))
     if all(os.path.isfile(p) for p in outputs):
+        if hessian_dir:
+            from ..vllm_calib.hessian_collect import hessian_weighting
+
+            with open(outputs[0], encoding="utf-8") as handle:
+                cached = json.load(handle).get("weighting", {})
+            if cached != hessian_weighting(calib.args or {}, calib.max_num_seqs):
+                raise ValueError("Hessian weighting changed; use a fresh hessian_dir")
         print(f"calib stage: reusing {', '.join(outputs)}")
-        run_smoothing(config, config_path)
         return
     if not config.dataset_config or not config.dataset_config.data_path:
         raise ValueError("calib stage needs dataset.data_path")
@@ -246,17 +306,22 @@ def run_calibration(config, config_path):
            "-c", config_path, "--model-path",
            (calib.args or {}).get("model_path") or config.model_config.model_path,
            "--image-embeds-dir", embeds]  # fmt: skip
+    if model_check:
+        cmd.extend(["--model-check", model_check])
     # Passed explicitly: the subprocess re-reads the YAML and would otherwise miss dirs
     # derived from a --save-path given on the command line.
     if hessian_dir:
-        smooth = smoothing_options(config)
-        if smooth and "config_groups" in smooth and not (calib.args or {}).get("modules"):
-            cmd += ["--modules", hessian_modules(spec_from_config(config))]
-        cmd += ["--hessian-dir", hessian_dir,
-                "--moe-stats-out", os.path.join(stats_dir, "moe_expert_stats.json")]  # fmt: skip
-        if (calib.args or {}).get("enable_mtp"):
-            cmd += ["--mtp-moe-stats-out",
-                    os.path.join(stats_dir, "mtp_moe_expert_stats.json")]  # fmt: skip
+        if quant and quant.name == "mixed" and not (calib.args or {}).get("modules"):
+            modules = hessian_modules(spec_from_config(config), include_act_stats=collect_moe)
+            cmd += ["--modules", modules]
+        cmd += ["--hessian-dir", hessian_dir]
+        if collect_moe:
+            cmd += ["--moe-stats-out", os.path.join(stats_dir, "moe_expert_stats.json")]
+            if (calib.args or {}).get("enable_mtp"):
+                cmd += [
+                    "--mtp-moe-stats-out",
+                    os.path.join(stats_dir, "mtp_moe_expert_stats.json"),
+                ]
     else:
         cmd += ["--output-dir", stats_dir]
     repo = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 4))
@@ -266,7 +331,6 @@ def run_calibration(config, config_path):
     missing = [p for p in outputs if not os.path.isfile(p)]
     if missing:
         raise RuntimeError(f"calibration finished without {missing}")
-    run_smoothing(config, config_path)
 
 
 def convert_checkpoint(spec, stage="all", node_rank=0, num_nodes=1, skip_existing=False):

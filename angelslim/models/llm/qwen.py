@@ -12,7 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import re
+from collections import defaultdict
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -24,9 +27,79 @@ from transformers.models.qwen3_moe.modeling_qwen3_moe import (
 
 from ...compressor.qat.modules.quantizer import fp8_cast_ste
 from ...compressor.quant.core import PTQSaveVllmHF
+from ...compressor.transform.rotation.r1_rot import R1Plan
 from ...utils.utils import find_layers, find_parent_layer_and_sub_name, print_info
 from ..base_model import BaseLLMModel
 from ..model_factory import SlimModelFactory
+
+
+class Qwen3MoeR1(R1Plan):
+    """Offline residual rotation for untied Qwen3 MoE checkpoints."""
+
+    def __init__(self, model_path, mtp_file=None, block_size=128, disable_mtp=False):
+        from ...compressor.quant.ckpt_convert.convert import ckpt_keys
+
+        root = Path(model_path)
+        cfg = json.loads((root / "config.json").read_text())
+        if (cfg.get("model_type"), cfg.get("architectures")) != (
+            "qwen3_moe",
+            ["Qwen3MoeForCausalLM"],
+        ):
+            raise ValueError("Qwen R1 requires Qwen3MoeForCausalLM")
+        if cfg.get("tie_word_embeddings") or cfg.get("attention_bias"):
+            raise ValueError("Qwen3 MoE R1 requires untied embeddings and bias-free attention")
+        if cfg.get("quantization_config") is not None or "angelslim_r1" in cfg:
+            raise ValueError("Qwen3 MoE R1 requires an unquantized, unrotated checkpoint")
+        if mtp_file or disable_mtp is not False or cfg.get("num_nextn_predict_layers"):
+            raise ValueError("Qwen3 MoE R1 does not support MTP")
+        dims = (
+            "hidden_size",
+            "num_hidden_layers",
+            "vocab_size",
+            "head_dim",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "num_experts",
+            "moe_intermediate_size",
+            "decoder_sparse_step",
+        )
+        if cfg.get("mlp_only_layers") or cfg.get("decoder_sparse_step", 1) != 1:
+            dims += ("intermediate_size",)
+        for key in dims:
+            if type(cfg.get(key)) is not int or cfg[key] < 1:
+                raise ValueError(f"Invalid Qwen3 MoE {key}")
+
+        h, d = cfg["hidden_size"], cfg["head_dim"]
+        super().__init__(h, block_size)
+        shards = defaultdict(list)
+        for key, shard in ckpt_keys(root).items():
+            shards[root / shard].append(key)
+        self._load_headers(shards, (".input_layernorm.weight", ".post_attention_layernorm.weight"))
+        self._expect("model.embed_tokens", (cfg["vocab_size"], h))
+        self._input("lm_head", self._norm("model.norm"), (cfg["vocab_size"], h))
+        passthrough = {"model.embed_tokens"}
+        q, kv = cfg["num_attention_heads"] * d, cfg["num_key_value_heads"] * d
+        for i in range(cfg["num_hidden_layers"]):
+            layer = f"model.layers.{i}."
+            attn = layer + "self_attn."
+            scale = self._norm(layer + "input_layernorm")
+            for proj, width in (("q_proj", q), ("k_proj", kv), ("v_proj", kv)):
+                self._input(attn + proj, scale, (width, h))
+            self._output(attn + "o_proj", (h, q))
+            for name in (attn + "q_norm", attn + "k_norm"):
+                self._expect(name, (d,))
+                passthrough.add(name)
+            scale = self._norm(layer + "post_attention_layernorm")
+            mlp = layer + "mlp."
+            if i in (cfg.get("mlp_only_layers") or []) or (i + 1) % cfg["decoder_sparse_step"]:
+                self._mlp(mlp, scale, cfg["intermediate_size"])
+            else:
+                self._experts(mlp, scale, cfg["num_experts"], cfg["moe_intermediate_size"])
+        unknown = (
+            self._shapes.keys() - self._outputs - self._ones - self._inputs.keys() - passthrough
+        )
+        if unknown:
+            raise ValueError(f"Unsupported Qwen3 MoE R1 tensor: {min(unknown)}")
 
 
 class QwenMoeExpertsWithLinear(Qwen3MoeExperts):

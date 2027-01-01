@@ -15,6 +15,11 @@
 from .audio import *  # noqa: F401 F403
 from .diffusion import *  # noqa: F401 F403
 from .llm import *  # noqa: F401 F403
+from .llm.qwen import Qwen3MoeR1
 from .model_factory import SlimModelFactory  # noqa: F401
 from .omni import *  # noqa: F401 F403
 from .vlm import *  # noqa: F401 F403
+from .vlm.hy4 import Hy4R1
+
+# Offline checkpoint planners do not require a runtime model loader.
+R1_MODELS = {"hy4": Hy4R1, "qwen": Qwen3MoeR1, "qwen3_moe": Qwen3MoeR1}

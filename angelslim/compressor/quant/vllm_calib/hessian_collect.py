@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""CLI for one vLLM forward that collects GPTQ Hessians: build the engine, arm the hooks from
+"""CLI for collecting GPTQ Hessians: build the vLLM engine, arm the hooks from
 ``hessian``, prefill, dump. Prompts: an angelslim dataset (``--dataset``), VLM rollout rows, or
 chunked text JSONL.
 CLI: ``python -m angelslim.compressor.quant.vllm_calib.hessian_collect -c <yaml> [flags]``."""
@@ -24,20 +24,45 @@ import math
 import os
 import re
 import sys
+from functools import partial
+
+import torch
 
 from .hessian import (
     dump_hessian_stats,
     setup_hessian_hooks,
     setup_hessian_hooks_on_draft,
 )
-from .llm import attention_backend
-from .llm import hf_config as load_hf_config
 from .llm import (
+    add_model_args,
+    attention_backend,
+    check_loaded_model,
+    collector_hf_inputs,
+    collector_options,
+    load_rollout_prompts,
     parse_with_yaml,
     patch_hpc_version,
     remap_mtp_stats_to_checkpoint,
     store_true,
+    text_prompts,
 )
+from .token_weights import (
+    TOKEN_WEIGHT_MODES,
+    TokenWeights,
+    prompt_scores,
+    weights_from_scores,
+)
+
+WEIGHT_DEFAULTS = {
+    "gate_weight": "off",
+    "gate_weight_power": 1.0,
+    "token_weight": "off",
+    "token_weight_floor": 0.25,
+    "token_weight_power": 1.0,
+    "token_weight_window": 0,
+    "token_weight_num_logprobs": 8,
+    "token_weight_temperature": 1.0,
+}
 
 DEFAULTS = {
     "tp_size": 1,
@@ -54,6 +79,7 @@ DEFAULTS = {
     "row_stride": 1,
     "num_speculative_tokens": 1,
     "max_num_batched_tokens": 16384,
+    **WEIGHT_DEFAULTS,
 }
 
 _COLLECTOR_ENV = {
@@ -65,14 +91,49 @@ _COLLECTOR_ENV = {
     "modules": "VLLM_HESSIAN_MODULES",
     "online_smooth_path": "VLLM_MOE_ONLINE_SMOOTH_PATH",
     "image_embeds_dir": "VLLM_IMAGE_EMBEDS_DIR",
+    "gate_weight": "VLLM_HESSIAN_GATE_WEIGHT",
+    "gate_weight_power": "VLLM_HESSIAN_GATE_POWER",
 }
+
+
+def hessian_weighting(options, max_num_seqs=None):
+    """Validate recipe or CLI options and identify the active settings for cache reuse."""
+    values = {key: options.get(key, default) for key, default in WEIGHT_DEFAULTS.items()}
+    for key, modes in (("token_weight", TOKEN_WEIGHT_MODES), ("gate_weight", ("off", "router"))):
+        if values[key] is False:  # YAML may parse off as False.
+            values[key] = "off"
+        if values[key] not in modes:
+            raise ValueError(f"invalid {key}: {values[key]!r}")
+    for key, default in WEIGHT_DEFAULTS.items():
+        value = values[key]
+        if isinstance(default, float):
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{key} must be a finite nonnegative number")
+        elif isinstance(default, int) and (type(value) is not int or value < 0):
+            raise ValueError(f"{key} must be a nonnegative integer")
+    if values["token_weight_floor"] > 1:
+        raise ValueError("token_weight_floor must be in [0, 1]")
+    if not values["token_weight_temperature"]:
+        raise ValueError("token_weight_temperature must be positive")
+    mode = values["token_weight"]
+    min_k = 2 if mode == "margin" else 1
+    if values["token_weight_num_logprobs"] < min_k:
+        raise ValueError(f"token_weight={mode} requires token_weight_num_logprobs >= {min_k}")
+    if mode != "off":
+        if max_num_seqs is not None and (type(max_num_seqs) is not int or max_num_seqs != 1):
+            raise ValueError("token weighting requires max_num_seqs=1 (--batch-size 1)")
+        if options.get("enable_prefix_caching"):
+            raise ValueError("token weighting requires enable_prefix_caching=false")
+    if mode != "margin":
+        del values["token_weight_temperature"]
+    active = tuple(k for k in ("token_weight", "gate_weight") if values[k] != "off")
+    return {k: v for k, v in values.items() if k.startswith(active)}
 
 
 def parse_args(argv=None, overrides=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("-c", "--config", help="flat YAML whose keys are option names")
-    p.add_argument("--model-path")
-    p.add_argument("--hf-overrides", type=json.loads, help="Runtime HF config overrides (JSON)")
+    add_model_args(p)
     p.add_argument("--data-path", dest="ptq_data_path")
     p.add_argument("--dataset", help="angelslim DataLoaderFactory type, e.g. TextDataset")
     p.add_argument("--image-dir", help="VLM images (default: <data dir>/images)")
@@ -92,6 +153,14 @@ def parse_args(argv=None, overrides=None):
     p.add_argument("--max-tokens-per-module", type=int, help="rows per shared H; 0 = no cap")
     p.add_argument("--rows-per-expert", type=int, help="row budget per expert of down_proj")
     p.add_argument("--expert-quota", type=float, help="fraction of experts that must fill")
+    p.add_argument("--gate-weight", choices=("off", "router"), help="MoE router weighting (AGQ)")
+    p.add_argument("--gate-weight-power", type=float)
+    p.add_argument("--token-weight", choices=TOKEN_WEIGHT_MODES, help="next-token scoring mode")
+    p.add_argument("--token-weight-floor", type=float)
+    p.add_argument("--token-weight-power", type=float)
+    p.add_argument("--token-weight-window", type=int)
+    p.add_argument("--token-weight-num-logprobs", type=int)
+    p.add_argument("--token-weight-temperature", type=float, help="margin temperature")
     p.add_argument("--row-stride", type=int, help="keep every N-th row")
     p.add_argument("--modules", help="regex over module names (re.search)")
     p.add_argument("--online-smooth-path", help="online smooth scales for down_proj inputs")
@@ -102,6 +171,12 @@ def parse_args(argv=None, overrides=None):
     args = parse_with_yaml(
         p, DEFAULTS, argv, overrides, required=("model_path", "ptq_data_path", "hessian_dir")
     )
+    try:
+        args.weighting = hessian_weighting(vars(args), args.batch_size)
+    except ValueError as exc:
+        p.error(str(exc))
+    args.token_weight = args.weighting.get("token_weight", "off")
+    args.gate_weight = args.weighting.get("gate_weight", "off")
     if args.mtp_moe_stats_out and not args.moe_stats_out:
         p.error("--mtp-moe-stats-out needs --moe-stats-out")
     return args
@@ -125,28 +200,14 @@ def load_chunks(path, tokenizer, max_length, num_samples):
 def build_inputs(args, tokenizer, hf_config):
     """``(prompts, max_images)``; ``max_images`` is 0 for text-only input."""
     if args.dataset:
-        from ....data.dataloader import DataLoaderFactory
-
-        loader = DataLoaderFactory.create_data_loader(
-            data_type=args.dataset, processor=tokenizer, device="cpu",
-            max_length=args.max_length, batch_size=1, shuffle=False,
-            num_samples=args.num_samples, data_source=args.ptq_data_path,
-        )  # fmt: skip
-        ids = [b["input_ids"][0][b["attention_mask"][0].bool()].tolist() for b in loader]
-        return [{"prompt_token_ids": x} for x in ids], 0
+        return text_prompts(args, tokenizer, dataset=args.dataset), 0
     pad_id = getattr(hf_config, "image_token_id", None)
     if pad_id is None:
         return load_chunks(args.ptq_data_path, tokenizer, args.max_length, args.num_samples), 0
 
-    from .llm import build_prompts, load_records
-
-    image_dir = args.image_dir or os.path.join(os.path.dirname(args.ptq_data_path), "images")
-    prompts, n_mm, max_images = build_prompts(
-        load_records(args.ptq_data_path, args.num_samples), tokenizer, image_dir,
-        int(pad_id), args.max_length, args.max_images_per_prompt,
-    )  # fmt: skip
+    prompts, n_mm, max_images = load_rollout_prompts(args, tokenizer, pad_id)
     print(f"[hessian] {len(prompts)} prompts, {n_mm} multimodal")
-    return prompts, max(1, max_images)
+    return prompts, 0 if args.language_model_only else max(1, max_images)
 
 
 def trunk_depth(hf_config):
@@ -186,6 +247,40 @@ def write_moe_stats(metas, out_path, mtp_out_path, depth):
     return len(trunk), len(mtp)
 
 
+def run_token_weight_pass(llm, prompts, args, hf_config):
+    """Score before installing any hooks; send only CPU token IDs and weights to workers."""
+    from vllm import SamplingParams
+
+    text = getattr(hf_config, "text_config", hf_config)
+    vocab = getattr(text, "vocab_size", None) or getattr(hf_config, "vocab_size", 0)
+    k = args.token_weight_num_logprobs
+    if not vocab or k > vocab:
+        raise ValueError("token_weight_num_logprobs requires a sufficiently large vocab_size")
+    params = SamplingParams(temperature=0, max_tokens=1, detokenize=False, prompt_logprobs=k)
+    outputs = llm.generate(prompts, params)
+    if len(outputs) != len(prompts):
+        raise ValueError("missing token weighting outputs")
+    ids, scores = [], []
+    for prompt, output in zip(prompts, outputs):
+        tokens, rows = output.prompt_token_ids, output.prompt_logprobs
+        if not tokens or not rows or len(rows) != len(tokens) or rows[0]:
+            raise ValueError("misaligned prompt logprobs")
+        if isinstance(prompt, dict) and prompt.get("prompt_token_ids", tokens) != tokens:
+            raise ValueError("prompt tokens changed or reordered during scoring")
+        ids.append(torch.tensor(tokens, dtype=torch.int32))
+        scores.append(
+            prompt_scores(rows, vocab, args.token_weight, k, args.token_weight_temperature)
+        )
+    weights = weights_from_scores(
+        scores,
+        args.token_weight,
+        args.token_weight_floor,
+        args.token_weight_power,
+        args.token_weight_window,
+    )
+    return TokenWeights(ids, weights)
+
+
 def main(argv=None, overrides=None):
     args = parse_args(argv, overrides)
     os.makedirs(args.hessian_dir, exist_ok=True)
@@ -199,13 +294,12 @@ def main(argv=None, overrides=None):
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     patch_hpc_version()
-    from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
 
     from . import image_embeds, worker_bootstrap
 
-    hf_config = load_hf_config(args.model_path, args.hf_overrides)
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
+    options = collector_options(args)
+    hf_config, tokenizer = collector_hf_inputs(args, options)
     prompts, max_images = build_inputs(args, tokenizer, hf_config)
     if not prompts:
         raise ValueError(f"no usable prompts in {args.ptq_data_path}")
@@ -235,13 +329,24 @@ def main(argv=None, overrides=None):
             mm_encoder_attn_backend="TORCH_SDPA",
             **image_embeds.engine_kwargs(),
         )
-    if args.hf_overrides:
-        kwargs["hf_overrides"] = args.hf_overrides
+    kwargs.update(options)
+    if args.token_weight != "off":
+        kwargs.update(
+            enable_prefix_caching=False, max_logprobs=max(20, args.token_weight_num_logprobs)
+        )
     llm = LLM(**kwargs)
 
     rpc = llm.llm_engine.collective_rpc
     rpc(worker_bootstrap())
-    print("[hessian] " + str(llm.apply_model(setup_hessian_hooks)[0]))
+    check_loaded_model(llm, args)
+    setup = setup_hessian_hooks
+    if args.token_weight != "off":
+        if max_images and args.image_embeds_dir:
+            # The scoring pass runs before the Hessian hooks install the image cache.
+            llm.apply_model(image_embeds.patch_image_embeds)
+        weights = run_token_weight_pass(llm, prompts, args, hf_config)
+        setup = partial(setup, token_weights=weights)
+    print("[hessian] " + str(llm.apply_model(setup)[0]))
     if args.enable_mtp:
         print("[hessian] draft: " + str(rpc(setup_hessian_hooks_on_draft)[0]))
 
@@ -259,7 +364,7 @@ def main(argv=None, overrides=None):
         return 1
     path = os.path.join(args.hessian_dir, "hessian_meta.json")
     with open(path, "w", encoding="utf-8") as f:
-        json.dump({"groups": groups, "modules": modules}, f, indent=1)
+        json.dump({"groups": groups, "modules": modules, "weighting": args.weighting}, f, indent=1)
     print(f"[hessian] {len(groups)} groups, {len(modules)} modules -> {path}")
 
     if args.moe_stats_out:

@@ -32,6 +32,8 @@ import os
 
 import torch
 
+from ...linear_transforms import clip_groups, right_blocks
+
 __all__ = [
     "power_of_two_smooth_scale",
     "fp8_group_qdq_act",
@@ -584,16 +586,65 @@ def norm_scale(norm, requested):
     return replacement, actual
 
 
-def apply_smooth_operations(name, tensor, operations, scales):
+def channel_importance(inputs):
+    """Average per-channel mean absolute activations, weighting each consumer equally."""
+    return torch.stack([x.abs().mean(0) for x in inputs]).mean(0)
+
+
+def awq_scale(importance, alpha, lower, upper):
+    """Normalize AWQ channel scales and project onto the exact BF16 fold grid."""
+    if not 0 < lower <= 1 <= upper or not 0 <= alpha <= 1:
+        raise ValueError("AWQ needs a positive scale range containing 1 and alpha in [0,1]")
+    s = importance.float().clamp_min(1e-4).pow(alpha)
+    s = s / (s.max() * s.min()).sqrt()
+    low, high = math.ceil(math.log2(lower)), math.floor(math.log2(upper))
+    return torch.exp2(s.log2().round().clamp(low, high))
+
+
+def _transform_weight(weight, dual, clipping):
+    """Clip W M^-T in FP32, before rounding to the checkpoint dtype."""
+    weight = right_blocks(weight, dual)
+    if clipping is not None:
+        weight = clip_groups(weight, clipping["weight"], clipping["weight_group"])
+    return weight
+
+
+def apply_smooth_operations(name, tensor, operations, scales, *, device=None, clipping=None):
     """Apply compensation without mutating the source or changing dtype.
     KV_b compensation touches V rows only; nonparticipants pass through.
     """
     ops = operations.get(name, [])
     if not ops:
         return tensor
+    matrices = [op for op in ops if op["op"] == "inverse_transpose"]
+    if matrices:
+        if len(matrices) != 1 or matrices[0]["axis"] != 1 or tensor.ndim not in (2, 3):
+            raise ValueError(f"expected one input transform for {name}")
+        device = tensor.device if device is None else device
+        if tensor.ndim == 3:
+            if len(ops) != 1 or not tensor.numel():
+                raise ValueError(f"expected one transform for a nonempty expert stack: {name}")
+            # A routed expert stack can be tens of GiB. Stage bounded chunks and
+            # reuse the same inverse for every expert, leaving the source untouched.
+            scale = scales[ops[0]["scale"]].to(device=device, dtype=torch.float32)
+            dual = torch.linalg.inv(scale).transpose(-1, -2)
+            out = torch.empty_like(tensor, memory_format=torch.contiguous_format)
+            chunk = max(1, (16 * 1024**2) // tensor[0].numel())
+            for src, dst in zip(tensor.split(chunk), out.split(chunk)):
+                part = _transform_weight(
+                    src.to(device=device, dtype=torch.float32), dual, clipping
+                ).to(tensor.dtype)
+                if not torch.isfinite(part).all():
+                    raise ValueError(f"nonfinite Smooth tensor: {name}")
+                dst.copy_(part)
+            return out
+        tensor = tensor.to(device)
     out = tensor.float().clone()
     for op in ops:
         scale = scales[op["scale"]].to(device=out.device, dtype=torch.float32)
+        if op["op"] == "inverse_transpose":
+            out = _transform_weight(out, torch.linalg.inv(scale).transpose(-1, -2), clipping)
+            continue
         if op["op"] == "replace":
             if scale.shape != out.shape or not torch.isfinite(scale).all():
                 raise ValueError(f"invalid replacement: {name}")

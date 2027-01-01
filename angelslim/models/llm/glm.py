@@ -43,6 +43,7 @@ class GLM(BaseLLMModel):
             "o_proj",
             "up_proj",
             "gate_proj",
+            "gate_up_proj",
             "down_proj",
         ]
         obs_layers = [nn.Linear]
@@ -50,8 +51,13 @@ class GLM(BaseLLMModel):
         layers_dict = find_layers(self.model, layers=obs_layers)
 
         ignore_layers = self.skip_layer_names()
+        requested_ignores = tuple(ignore_layers)
         for name, module in layers_dict.items():
-            if name.startswith(self.block_name) and name.split(".")[-1] in names:
+            if (
+                name.startswith(self.block_name + ".")
+                and name.rsplit(".", 1)[-1] in names
+                and not any(pattern in name for pattern in requested_ignores)
+            ):
                 observer_layers_dict[name] = module
             else:
                 ignore_layers.append(name)
@@ -108,7 +114,9 @@ class GLM(BaseLLMModel):
                 tensor = self.input_observer_amax_dict[key]
                 act_scales.append(tensor)
             input_observer_amax = max(act_scales)
-        elif "gate_proj" in name or "up_proj" in name:
+        # GLM-4 Dense has one fused gate_up_proj with its own observer. Only
+        # distinct gate and up modules need a joint scale.
+        elif name.rsplit(".", 1)[-1] in ("gate_proj", "up_proj"):
             prefix = name.rsplit(".", 1)[0]
             gate_name = f"{prefix}.gate_proj"
             up_name = f"{prefix}.up_proj"

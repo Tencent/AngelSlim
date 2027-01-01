@@ -35,12 +35,19 @@ import re
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional, Tuple
 
 import torch
 
+from ...flatquant_replay import block_groups, solve_block
+from ...linear_transforms import ONLINE, validate_blocks
+from ...reconstruction import group_sizes, solve
+from ..struct import input_name, layer_prefix, learned_layout
 from .tensor_math import (
+    awq_scale,
     bf16_equivalence_error,
+    channel_importance,
     consumer_error,
     norm_scale,
     power_of_two_smooth_scale,
@@ -57,6 +64,7 @@ __all__ = [
     "build_plan",
     "load_smooth_plan",
     "search_offline_scales",
+    "search_offline_plan",
     # smooth_stats
     "SmoothStats",
     "load_smooth_stats",
@@ -288,7 +296,7 @@ class TensorReader:
     def __init__(self, root, model_name=""):
         from safetensors import safe_open
 
-        from ..struct import LAYER_PREFIXES, resolve_model_name
+        from ..struct import resolve_model_name
 
         self.root = Path(root).resolve()
         config = json.loads((self.root / "config.json").read_text())
@@ -302,15 +310,8 @@ class TensorReader:
         else:
             with safe_open(self.root / "model.safetensors", framework="pt") as handle:
                 self.weight_map = {key: "model.safetensors" for key in handle.keys()}
-        # Exclude ViT/DFly norms; accept the VLM language_model prefix.
-        prefixes = [
-            base
-            for base in LAYER_PREFIXES
-            if f"{base}.0.input_layernorm.weight" in self.weight_map
-        ]
-        if len(prefixes) != 1:
-            raise ValueError("expected one main input_layernorm")
-        self.layer_prefix = prefixes[0]
+        self.layer_prefix = layer_prefix(self.weight_map)
+        self._shapes = {}
 
     def has(self, key):
         return key in self.weight_map
@@ -318,8 +319,12 @@ class TensorReader:
     def shape(self, key):
         from safetensors import safe_open
 
-        with safe_open(self.root / self.weight_map[key], framework="pt") as handle:
-            return tuple(handle.get_slice(key).get_shape())
+        if key not in self._shapes:
+            with safe_open(self.root / self.weight_map[key], framework="pt") as handle:
+                self._shapes.update(
+                    (k, tuple(handle.get_slice(k).get_shape())) for k in handle.keys()
+                )
+        return self._shapes[key]
 
     def get(self, key):
         from safetensors import safe_open
@@ -330,12 +335,101 @@ class TensorReader:
             raise ValueError(f"Offline Smooth requires original BF16 tensor: {key}")
         return tensor
 
+    def expert_layout(self, name, targets):
+        """Validate one complete routed projection and order its keys by expert, then gate/up."""
+        shape = self.shape(targets[0])
+        count = self.config.get("num_experts") or self.config.get("n_routed_experts")
+        if (
+            len(shape) == 3
+            and len(targets) == 1
+            and (count is None or count == shape[0])
+            and not re.search(r"\.experts\.\d+\.", targets[0])
+        ):
+            return shape, targets
+        if len(shape) != 2 or not count:
+            raise ValueError(f"{name}: invalid expert layout or missing expert count")
+        prefix = targets[0].rsplit(".", 3)[0]
+        parts = ("down",) if name.endswith(".down_proj") else ("gate", "up")
+        ordered = [f"{prefix}.{i}.{part}_proj.weight" for i in range(count) for part in parts]
+        if set(targets) != set(ordered) or any(self.shape(k) != shape for k in targets):
+            raise ValueError(f"{name}: expected complete split experts with matching shapes")
+        return (count, len(parts) * shape[0], shape[1]), ordered
+
+    def expert_weights(self, spec, active):
+        """Load only the experts used by this replay, in routing order."""
+        from safetensors import safe_open
+
+        keys = spec["targets"]
+        if len(self.shape(keys[0])) == 2:
+            parts = len(keys) // spec["expert_shape"][0]
+            for i in active:
+                weights = [self.get(k) for k in keys[i * parts : (i + 1) * parts]]
+                yield weights[0] if parts == 1 else torch.cat(weights)
+            return
+        (key,) = keys
+        with safe_open(self.root / self.weight_map[key], framework="pt") as handle:
+            source = handle.get_slice(key)
+            if source.get_dtype() != "BF16":
+                raise ValueError(f"expected BF16 expert weights: {key}")
+            for i in active:
+                yield source[i]
+
+    def reconstruction_weight(self, spec):
+        """Sample across experts without loading a multi-GB stack on the search device."""
+        if spec["kind"] != "moe":
+            weights = [self.get(k) for k in spec["targets"]]
+            return weights[0] if len(weights) == 1 else torch.cat(weights)
+        experts, rows, _ = spec["expert_shape"]
+        active = [i * (experts - 1) // 3 for i in range(4)]
+        tiles = []
+        for i, weight in enumerate(self.expert_weights(spec, active)):
+            start = (i * ((rows - 1) // 128) // 3) * 128
+            tiles.append(weight[start : start + 128])
+        return torch.cat(tiles)
+
+
+def _learned_specs(reader, groups):
+    layout = learned_layout(reader.model_name)
+    by_input = {}
+    for key, group in sorted(groups.items()):
+        method, fmt = group.transform, group.fmt
+        name = input_name(key)
+        kind, source = layout.describe(name, int(reader.config["num_hidden_layers"]))
+        qdq = dict(format_name=fmt.name, group_size=fmt.group, act=getattr(fmt, "act", None))
+        spec = by_input.setdefault(
+            source, dict(name=name, kind=kind, method=method, qdq=qdq, targets=[])
+        )
+        if spec["method"] != method or spec["qdq"] != qdq:
+            raise ValueError(f"{source}: fused projections need the same transform and format")
+        shape = reader.shape(key)
+        if not shape or min(shape) <= 0 or (kind != "moe" and len(shape) != 2):
+            raise ValueError(f"{key}: invalid {kind} projection shape {shape}")
+        spec["targets"].append(key)
+    for source, spec in by_input.items():
+        if spec["kind"] == "moe":
+            spec["expert_shape"], spec["targets"] = reader.expert_layout(source, spec["targets"])
+        spec["consumers"] = spec["targets"]
+        siblings = layout.fused_members(source)
+        if siblings and siblings != {input_name(k) for k in spec["targets"]}:
+            raise ValueError(f"{source}: select all fused projections for the same transform")
+    return list(by_input.values())
+
 
 def offline_group_specs(
-    reader, modules=None, config_groups=None, algorithm="rtn", gptq=None, ignore=()
+    reader,
+    modules=None,
+    config_groups=None,
+    algorithm="rtn",
+    gptq=None,
+    ignore=(),
 ):
     """Select supported targets; all consumers of their input must be compensated."""
-    from ....quant.ckpt_convert.convert import Router, build_groups, compile_pattern
+    from ....quant.ckpt_convert.convert import (
+        Router,
+        build_groups,
+        compile_pattern,
+        module_name,
+    )
     from ..struct import DEFAULT_MODULES, get_smooth_pairs
 
     if modules is None and config_groups is None:
@@ -348,25 +442,50 @@ def offline_group_specs(
     matchers = [re.compile(p.removeprefix("re:")) for p in patterns or []]
     router = Router(build_groups(config_groups, algorithm, gptq)) if config_groups else None
     ignored = [compile_pattern(p) for p in ignore]
-    requested = set()
+    requested, learned = {}, {}
+    required = (
+        {g.name for g in router.groups if g.needs_plan and not g.smooth} if router else set()
+    )
     for key in reader.weight_map:
-        name = input_name(key)
+        name = module_name(key)
         if any(m(name) for m in ignored):
             continue
         group = router.route(name) if router else None
-        if router and (group is None or not group.smooth):
+        if router and (group is None or not group.needs_plan):
             continue
-        if patterns is not None and not any(m.search(name) for m in matchers):
+        # Legacy smooth.modules in a template can be narrower than the learned groups.
+        if group and group.transform in ONLINE:
+            learned[key] = group
+        elif patterns is not None and not any(m.search(input_name(key)) for m in matchers):
+            if group and not group.smooth:
+                raise ValueError(
+                    f"{name}: smooth.modules excludes a requested {group.transform} target"
+                )
             continue
-        requested.add(key)
-    supported, specs = set(), []
+        requested[key] = group.transform if group else "smooth"
+        if group:
+            required.discard(group.name)
+    if required:
+        raise ValueError(f"transform groups matched no weights: {sorted(required)}")
+    specs = _learned_specs(reader, learned) if learned else []
+    supported = set(learned)
+    if supported == requested.keys():
+        return specs
     for spec in get_smooth_pairs(reader.model_name, reader):
-        targets = [key for key in spec["consumers"] if key in requested]
+        targets = [key for key in spec["consumers"] if key in requested and key not in supported]
         if targets:
+            methods = {requested[k] for k in spec["consumers"] if k in requested}
+            if len(methods) > 1:
+                raise ValueError(
+                    f'{spec["name"]}: consumers sharing an input need the same transform'
+                )
+            spec["method"] = methods.pop()
             spec["targets"] = targets
             supported.update(targets)
             specs.append(spec)
-    unsupported = requested - supported
+    unsupported = requested.keys() - supported
+    if any(requested[k] != "smooth" for k in unsupported):
+        raise ValueError(f"unsupported transform targets: {sorted(unsupported)[:5]}")
     if unsupported:
         warnings.warn(
             f"Offline Smooth skips {len(unsupported)} unsupported targets: "
@@ -379,10 +498,6 @@ def offline_group_specs(
 def smooth_selection(options):
     keys = ("modules", "config_groups", "algorithm", "gptq", "ignore")
     return {key: options[key] for key in keys if key in options}
-
-
-def input_name(weight_name):
-    return weight_name.removesuffix(".weight").removeprefix("language_model.")
 
 
 def target_absmax(spec, stats, device="cpu"):
@@ -417,23 +532,32 @@ def weight_input_absmax(reader, keys):
 def _offline_operations(spec):
     """Map a Smooth group to per-tensor compensation operations."""
     name = spec["name"]
+    if spec.get("method") in ONLINE:
+        return {key: [dict(op="inverse_transpose", axis=1, scale=name)] for key in spec["targets"]}
     scale = name + (".actual" if "norm" in spec else ".scale")
     operations = {key: [dict(op="mul", axis=1, scale=scale)] for key in spec["consumers"]}
     if "norm" in spec:
         operations[spec["norm"]] = [dict(op="replace", axis=0, scale=name + ".norm_replacement")]
     else:
         operations[spec["producer"]] = [
-            dict(op="div", axis=0, scale=scale, selector=spec["selector"])
+            dict(op="div", axis=0, scale=scale, selector=spec.get("selector"))
         ]
     return operations
 
 
 def _validate_offline_plan(reader, operations, scales):
     """Check scales and compensation shapes against shard headers."""
+    validated = set()
     for key, ops in operations.items():
         shape = reader.shape(key)
         for op in ops:
             value = scales[op["scale"]]
+            if op["op"] == "inverse_transpose":
+                basis = (op["scale"], shape[-1])
+                if basis not in validated:
+                    validate_blocks(value, shape[-1])
+                    validated.add(basis)
+                continue
             if value.ndim != 1 or not value.numel() or not torch.isfinite(value).all():
                 raise ValueError(f"invalid Smooth scale: {op['scale']}")
             if op["op"] == "replace":
@@ -458,6 +582,37 @@ def _validate_offline_plan(reader, operations, scales):
                 raise ValueError(f"Smooth compensation shape mismatch: {key}")
 
 
+def _scale_policy(groups):
+    policies = {"block_matrix" if g["method"] in ONLINE else "power_of_two" for g in groups}
+    return "mixed" if len(policies) > 1 else next(iter(policies), "power_of_two")
+
+
+def _plan_signature(groups):
+    return {g["name"]: (g["targets"], g.get("method", "smooth"), g.get("qdq")) for g in groups}
+
+
+def _validate_clipping(reader, groups):
+    for group in groups:
+        if "clipping" not in group:
+            continue
+        clip = group["clipping"]
+        width = reader.shape(group["targets"][0])[-1]
+        if (
+            group["method"] != "flatquant"
+            or not isinstance(clip, dict)
+            or set(clip) != {"activation", "weight", "activation_group", "weight_group"}
+            or any(
+                type(clip[k]) not in (float, int) or not 0 < clip[k] <= 1
+                for k in ("activation", "weight")
+            )
+            or any(
+                type(clip[k]) is not int or clip[k] != size
+                for k, size in group_sizes(width, **group["qdq"]).items()
+            )
+        ):
+            raise ValueError(f"{group['name']}: invalid FlatQuant clipping settings")
+
+
 def load_smooth_plan(path, selection=None, model_name=""):
     """Load and validate (operations, scales, manifest)."""
     from safetensors import safe_open
@@ -479,32 +634,66 @@ def load_smooth_plan(path, selection=None, model_name=""):
     for spec in specs:
         _merge_operations(expected, _offline_operations(spec))
     if (
-        manifest.get("scale_policy") != "power_of_two"
+        manifest.get("scale_policy") != _scale_policy(specs)
         or manifest.get("fp8_scale_dtype") != "float32"
         or manifest["operations"] != expected
-        or {g["name"]: g["targets"] for g in manifest["groups"]}
-        != {s["name"]: s["targets"] for s in specs}
+        or _plan_signature(manifest["groups"]) != _plan_signature(specs)
     ):
-        raise ValueError("plan differs from the required FP32-FP8 attention compensation graph")
+        raise ValueError(
+            "plan differs from the required projection, transform or quantization format"
+        )
     with safe_open(path.parent / manifest["scale_file"], framework="pt", device="cpu") as handle:
         scales = {key: handle.get_tensor(key).float() for key in handle.keys()}
     _validate_offline_plan(reader, expected, scales)
+    _validate_clipping(reader, manifest["groups"])
     return manifest["operations"], scales, manifest
 
 
 def build_plan(
-    model_path, stats, selected_alpha, lower=1 / 12, upper=2, selection=None, model_name=""
+    model_path,
+    stats,
+    selected_alpha,
+    lower=1 / 12,
+    upper=2,
+    selection=None,
+    model_name="",
+    fitted=None,
+    fit_metrics=None,
 ):
-    """Build (manifest, scales) from selected Smooth alphas."""
+    """Build the shared conversion plan from selected scales and fitted matrices."""
     reader = TensorReader(model_path, model_name)
     stats = stats.get("stats", stats)
     operations, scales, groups = {}, {}, []
     for spec in offline_group_specs(reader, **(selection or {})):
-        name, alpha = spec["name"], float(selected_alpha[spec["name"]])
-        act = target_absmax(spec, stats)
-        requested = power_of_two_smooth_scale(
-            act, weight_input_absmax(reader, spec["targets"]), alpha, lower, upper
-        )
+        name, method = spec["name"], spec["method"]
+        _merge_operations(operations, _offline_operations(spec))
+        if method in ONLINE:
+            scales[name] = fitted[name]
+            group = dict(
+                name=name,
+                method=method,
+                scale=name,
+                targets=spec["targets"],
+                qdq=spec["qdq"],
+                kind=spec["kind"],
+            )
+            metrics = (fit_metrics or {}).get(name, {})
+            for field in ("loss", "reconstruction", "members", "clipping"):
+                if field in metrics:
+                    group[field] = metrics[field]
+            groups.append(group)
+            continue
+        alpha = float(selected_alpha[name])
+        if method == "awq":
+            requested = fitted[name]
+        else:
+            requested = power_of_two_smooth_scale(
+                target_absmax(spec, stats),
+                weight_input_absmax(reader, spec["targets"]),
+                alpha,
+                lower,
+                upper,
+            )
         scale_key = name + (".actual" if "norm" in spec else ".scale")
         if "norm" in spec:
             replacement, actual = norm_scale(reader.get(spec["norm"]), requested)
@@ -512,16 +701,22 @@ def build_plan(
             scales[scale_key] = actual
         else:
             scales[scale_key] = requested
-        _merge_operations(operations, _offline_operations(spec))
-        groups.append(dict(name=name, alpha=alpha, scale=scale_key, targets=spec["targets"]))
+        groups.append(
+            dict(name=name, method=method, alpha=alpha, scale=scale_key, targets=spec["targets"])
+        )
     _validate_offline_plan(reader, operations, scales)
+    _validate_clipping(reader, groups)
     return (
         dict(
             model_path=str(reader.root),
             model_name=reader.model_name,
-            scale_policy="power_of_two",
+            scale_policy=_scale_policy(groups),
             fp8_scale_dtype="float32",
-            objective="local_fp8_rtn_qdq_without_gptq_hessian",
+            objective=(
+                "local_rtn_qdq_without_gptq_hessian"
+                if any("qdq" in g for g in groups)
+                else "local_fp8_rtn_qdq_without_gptq_hessian"
+            ),
             scale_file="smooth_scales.safetensors",
             groups=groups,
             operations=operations,
@@ -531,8 +726,8 @@ def build_plan(
     )
 
 
-def search_offline_scales(args):
-    """Search Smooth alpha by local FP8 RTN error, without Hessian weighting."""
+def search_offline_scales(args, fitted=None):
+    """Search Smooth/AWQ scales or fit matrices with each group's RTN quantizer."""
     from safetensors import safe_open
 
     alphas = sorted(set(float(x) for x in args.alphas))
@@ -544,19 +739,71 @@ def search_offline_scales(args):
     raw = json.loads(Path(args.stats).read_text())
     stats = raw.get("stats", raw)
     errors, selected = {}, {}
+    if fitted is None:
+        fitted = {}
     with safe_open(args.samples, framework="pt", device="cpu") as sample_file:
-        for spec in offline_group_specs(reader, **smooth_selection(vars(args))):
+        specs = offline_group_specs(reader, **smooth_selection(vars(args)))
+        flat = dict(getattr(args, "flatquant", {}))
+        mode = flat.pop("reconstruction", "linear")
+        if mode not in ("linear", "block", "subblock"):
+            raise ValueError("flatquant.reconstruction must be linear, block or subblock")
+        block_tokens = flat.pop("block_tokens", 8)
+
+        def record(spec, matrix, metrics):
+            name, method = spec["name"], spec["method"]
+            fitted[name] = matrix.detach().float().cpu().contiguous()
+            errors[name] = dict(metrics, method=method, targets=spec["targets"])
+            print(f"[{method}] {name} error={metrics['best']:.6g}", flush=True)
+
+        if mode != "linear":
+            flat.setdefault("learnable_clipping", True)
+            for kind, members in block_groups(reader, specs, joint_mlp=mode == "block"):
+                results = solve_block(
+                    reader,
+                    sample_file,
+                    kind,
+                    members,
+                    args.device,
+                    block_tokens=block_tokens,
+                    minimum_gain=args.minimum_gain,
+                    **flat,
+                )
+                for member, (matrix, metrics) in zip(members, results):
+                    record(member, matrix, metrics)
+
+        for spec in specs:
             name = spec["name"]
+            if name in errors:
+                continue
             inputs = [
-                sample_file.get_tensor(input_name(k)).to(args.device).float()
-                for k in spec["targets"]
+                sample_file.get_tensor(source).to(args.device).float()
+                for source in dict.fromkeys(map(input_name, spec["targets"]))
             ]
+            method = spec["method"]
+            if method in ONLINE:
+                if any(not torch.equal(x, inputs[0]) for x in inputs[1:]):
+                    raise ValueError(f"{name}: fused projections have inconsistent inputs")
+                matrix, metrics = solve(
+                    method,
+                    inputs[0],
+                    reader.reconstruction_weight(spec).to(args.device),
+                    **spec["qdq"],
+                    **(flat if method == "flatquant" else getattr(args, method, {})),
+                )
+                if method == "flatquant" and mode != "linear":
+                    metrics["reconstruction"] = "linear"
+                record(spec, matrix, metrics)
+                continue
             act = target_absmax(spec, stats, args.device)
             if any(x.ndim != 2 or not x.numel() or x.shape[1:] != act.shape for x in inputs):
                 raise ValueError(f"{name}: activation sample/statistic shape mismatch")
             weights = {k: reader.get(k).to(args.device) for k in spec["consumers"]}
             targets = [weights[k] for k in spec["targets"]]
-            maximum = torch.stack([w.float().abs().amax(0) for w in targets]).amax(0)
+            if method == "awq":
+                act = channel_importance(inputs)
+                maximum = None
+            else:
+                maximum = torch.stack([w.float().abs().amax(0) for w in targets]).amax(0)
             norm = reader.get(spec["norm"]).to(args.device) if "norm" in spec else None
             baseline = consumer_error(inputs, targets, torch.ones_like(act), args.device)
             if not math.isfinite(baseline):
@@ -564,9 +811,12 @@ def search_offline_scales(args):
             best_error, best_alpha, best_scale = baseline, 0.0, torch.ones_like(act)
             cache, candidates = {}, {}
             for alpha in alphas:
-                scale = power_of_two_smooth_scale(
-                    act, maximum, alpha, args.smooth_min, args.smooth_max
-                )
+                if method == "awq":
+                    scale = awq_scale(act, alpha, args.smooth_min, args.smooth_max)
+                else:
+                    scale = power_of_two_smooth_scale(
+                        act, maximum, alpha, args.smooth_min, args.smooth_max
+                    )
                 actual = norm_scale(norm, scale)[1] if norm is not None else scale
                 key = actual.cpu().numpy().tobytes()
                 if key not in cache:
@@ -582,12 +832,16 @@ def search_offline_scales(args):
             )
             producer_error = 0.0
             if "producer" in spec:
-                selector = spec["selector"]
+                selector = spec.get("selector")
                 producer_error = producer_equivalence_error(
                     sample_file.get_tensor(input_name(spec["producer"])).to(args.device),
                     reader.get(spec["producer"]),
                     best_scale,
-                    tuple(selector[k] for k in ("heads", "head_width", "offset", "length")),
+                    (
+                        tuple(selector[k] for k in ("heads", "head_width", "offset", "length"))
+                        if selector
+                        else None
+                    ),
                 )
             if (
                 not math.isfinite(eq)
@@ -596,21 +850,60 @@ def search_offline_scales(args):
             ):
                 raise RuntimeError(f"{name}: non-exact BF16 compensation {eq}, {producer_error}")
             selected[name] = best_alpha
+            if method == "awq":
+                fitted[name] = best_scale.cpu()
             errors[name] = dict(
+                method=method,
                 baseline=baseline,
                 smooth=best_error,
                 candidates=candidates,
                 compensation=max(eq, producer_error),
                 targets=spec["targets"],
             )
-            print(f"[smooth] {name} alpha={best_alpha} error={best_error:.6g}", flush=True)
+            print(f"[{method}] {name} alpha={best_alpha} error={best_error:.6g}", flush=True)
             del weights, targets, maximum, inputs
+    learned = any(entry["method"] in ONLINE for entry in errors.values())
     report = dict(
         selected_alpha=selected,
         errors=errors,
-        objective="local_fp8_rtn_qdq_without_gptq_hessian",
+        objective=(
+            "local_rtn_qdq_without_gptq_hessian"
+            if learned
+            else "local_fp8_rtn_qdq_without_gptq_hessian"
+        ),
         fp8_scale_dtype="float32",
-        activation_quantization="dynamic_per_token_group_128_fp8_e4m3",
+        activation_quantization="per_group" if learned else "dynamic_per_token_group_128_fp8_e4m3",
     )
     save_alpha_search_results(report, args.output)
     return report
+
+
+def search_offline_plan(config):
+    """Fit a plan from <run_root>/smooth/{stats.json,samples.safetensors} and return its path."""
+    from safetensors.torch import save_file
+
+    root = Path(config["run_root"]) / "smooth"
+    args = SimpleNamespace(**config)
+    args.stats = root / "stats.json"
+    args.samples = root / "samples.safetensors"
+    args.output = root / "search.json"
+    fitted = {}
+    report = search_offline_scales(args, fitted=fitted)
+    plan, scales = build_plan(
+        args.model_path,
+        json.loads(args.stats.read_text())["stats"],
+        report["selected_alpha"],
+        args.smooth_min,
+        args.smooth_max,
+        selection=smooth_selection(config),
+        model_name=args.model_name,
+        fitted=fitted,
+        fit_metrics=report["errors"],
+    )
+    plan_dir = root / "plan"
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    save_file(scales, str(plan_dir / plan["scale_file"]))
+    path = plan_dir / "smooth_plan.json"
+    save_smooth_stats(plan, path)
+    print(f"[smooth] plan: {path}", flush=True)
+    return str(path)

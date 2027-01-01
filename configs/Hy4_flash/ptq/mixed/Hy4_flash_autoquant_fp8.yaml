@@ -1,0 +1,73 @@
+# HY4 Flash AutoQuant: separate linear and routed-expert groups for ablations.
+# The generator removes draft groups that are absent from the checkpoint.
+global:
+  save_path: /path/to/variant
+model:
+  name: hy4
+  model_path: /path/to/bf16
+dataset:
+  name: VLMRollout
+  data_path: /path/to/ptq_data.jsonl
+  max_seq_length: 16384
+  num_samples: 0
+compression:
+  name: PTQWeightOnly
+  calibrate:
+    backend: vllm
+    tp_size: 8
+    max_num_seqs: 2
+    distributed_executor_backend: mp
+    args:
+      gpu_memory_utilization: 0.62
+      max_num_batched_tokens: 4096
+      vision_budget: 8448
+      max_images_per_prompt: 4
+      # Include the fused aliases used by the Hessian collector.
+      modules: '(?:^|\.)model\.layers\.\d+\.(?:self_attn\.(?:linear_gate|o_proj|q_b_proj)|mlp\.(?:shared_experts|experts)\.(?:\d+\.)?(?:gate_up_proj|gate_proj|up_proj|down_proj))$'
+      enable_mtp: false
+  quantization:
+    name: mixed
+    save_name: compressed-tensors
+    algorithm: gptq
+    gptq: {damp: 0.05, mode: per_column}
+    num_workers: 8
+    config_groups:
+      linear_mxfp8:
+        format: mxfp8
+        algorithm: gptq
+        targets:
+          - 're:model\.layers\.(?!0\.)\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$'
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj)$'
+      moe_fp8:
+        format: fp8_block
+        block_size: [128, 128]
+        algorithm: gptq
+        targets:
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)$'
+          - 're:model\.layers\.(?!0\.)\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$'
+      mtp_linear_mxfp8:
+        format: mxfp8
+        algorithm: rtn
+        targets:
+          - 're:model\.mtp_layers\.\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$'
+          - 're:model\.mtp_layers\.\d+\.mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj)$'
+      mtp_moe_fp8:
+        format: fp8_block
+        block_size: [128, 128]
+        algorithm: rtn
+        targets:
+          - 're:model\.mtp_layers\.\d+\.mlp\.experts\.(?:gate_up_proj|down_proj)$'
+          - 're:model\.mtp_layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)$'
+      dfly_fp8:
+        format: fp8_block
+        block_size: [128, 128]
+        algorithm: rtn
+        targets:
+          - 're:model\.dfly_layers\.\d+\.self_attn\.(?:linear_gate|o_proj|q_b_proj)$'
+          - 're:model\.dfly_layers\.\d+\.mlp\.(?:gate_proj|up_proj|down_proj)$'
+    ignore_layers:
+      - 're:model\.layers\.0\..*'
+      - 're:.*lm_head$'
+      - 're:.*shared_head\.head$'
+      - 're:^visual\..*'
+      - 're:^vit\..*'
