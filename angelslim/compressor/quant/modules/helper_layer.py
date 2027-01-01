@@ -587,11 +587,12 @@ class QDQModule(torch.nn.Module):
             self.input_scale = torch.nn.Parameter(input_scale, requires_grad=False)
         else:
             self.input_scale = None
-        if self.output_scale:
+        if self.output_scale is not None:
             self.output_scale = torch.nn.Parameter(self.output_scale, requires_grad=False)
 
     def forward(self, x):
         input_scale = self.input_scale
+        qinput = x
         if self.quant_algo == "fp8_dynamic" and input_scale is None:
             if x.numel():
                 # gemm_fp8 dequantizes in x.dtype. Leave room for the scale to round up.
@@ -602,7 +603,7 @@ class QDQModule(torch.nn.Module):
             else:
                 input_scale = x.new_ones((), dtype=torch.float32)
             qinput = quantize_activation_per_tensor_fp8(x, input_scale)
-        elif self.input_scale:
+        elif self.input_scale is not None:
             if "fp8" in self.quant_algo:
                 qinput = quantize_activation_per_tensor_fp8(x, self.input_scale)
             elif "int8" in self.quant_algo:
@@ -639,11 +640,13 @@ class QDQModule(torch.nn.Module):
                 out_dtype=x.dtype,
             )
         elif "int8" in self.quant_algo:
-            output = torch.nn.functional.linear(x, self.weight * self.weight_scale, bias=self.bias)
+            output = torch.nn.functional.linear(
+                qinput, self.weight * self.weight_scale, bias=self.bias
+            )
         else:
             raise ValueError(f"Unsupported quantization algorithm: {self.quant_algo}")
 
-        if self.output_scale:
+        if self.output_scale is not None:
             if "fp8" in self.quant_algo:
                 qoutput = quantize_activation_per_tensor_fp8(output, self.output_scale)
                 output = qoutput.to(output.dtype) * self.output_scale
@@ -675,7 +678,8 @@ class QLinear(torch.nn.Module):
             self.input_scale = None
 
     def forward(self, x):
-        if self.input_scale:
+        qinput = x
+        if self.input_scale is not None:
             if "fp8" in self.quant_algo:
                 qinput = quantize_activation_per_tensor_fp8(x, self.input_scale)
             elif "int8" in self.quant_algo:
@@ -693,7 +697,9 @@ class QLinear(torch.nn.Module):
                 out_dtype=x.dtype,
             )
         elif "int8" in self.quant_algo:
-            output = torch.nn.functional.linear(x, self.weight * self.weight_scale, bias=self.bias)
+            output = torch.nn.functional.linear(
+                qinput, self.weight * self.weight_scale, bias=self.bias
+            )
         else:
             raise ValueError(f"Unsupported quantization algorithm: {self.quant_algo}")
 
