@@ -152,16 +152,16 @@ def gemm_fp8(act, act_scale, weight, weight_scale, bias, out_dtype):
 @torch.no_grad()
 def quantize_weight_int(
     x: torch.Tensor, scales: torch.Tensor, bits=8
-) -> Tuple[torch.Tensor, float]:
-    if scales.ndim == 2:  # weight group-wise
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if scales.ndim == 2 and scales.shape[1] > 1:  # weight group-wise
         scales = torch.repeat_interleave(scales, x.shape[1] // scales.shape[1], dim=-1)
     bnt = (1 << (bits - 1)) - 1
 
     while scales.ndim < x.ndim:
         scales = scales.unsqueeze(-1)
-    scales.div_(bnt)
-    x.div_(scales).round_().clamp_(-bnt - 1, bnt)
-    return x, scales
+    scales = scales / bnt
+    q = torch.clamp(torch.round(x / scales), -bnt - 1, bnt)
+    return q, scales
 
 
 @torch.no_grad()
@@ -186,7 +186,7 @@ def quantize_weight_int4_groupwise(
 
 
 def tensor_quant_dequant_int(x, scales, bits=8):
-    if scales.ndim == 2:  # weight group-wise
+    if scales.ndim == 2 and scales.shape[1] > 1:  # weight group-wise
         scales = torch.repeat_interleave(scales, x.shape[1] // scales.shape[1], dim=-1)
     bnt = (1 << (bits - 1)) - 1
 
@@ -199,7 +199,7 @@ def tensor_quant_dequant_int(x, scales, bits=8):
 
 
 def tensor_quant(x, scales, bits=8):
-    if len(scales.shape) == 2:  # weight group-wise
+    if len(scales.shape) == 2 and scales.shape[1] > 1:  # weight group-wise
         scales = torch.repeat_interleave(scales, x.shape[1] // scales.shape[1], dim=-1)
     bnt = (1 << (bits - 1)) - 1
     quant_scale = scales

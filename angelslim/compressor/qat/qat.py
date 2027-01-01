@@ -92,10 +92,11 @@ def _run_rank0_io(action, context: str, fallback_device=None) -> None:
 def _qdq_weight_scale(weight_quantizer, scale):
     """Translate a QAT weight-quantizer scale into what ``QDQModule`` expects.
 
-    The QAT int4 quantizer of ``w4a8_fp8`` stores the int4 *step* per group
-    (``x_q = clamp(round(x / scale), -8, 7) * scale``), while ``QDQModule``
-    takes the per-group abs-max and exports ``absmax / 8`` as the int4 step.
-    Multiply by 8 so the exported int4 grid is exactly the one trained on.
+    QAT quantizers store the quantization *step* (``absmax / qmax`` for integer
+    formats and ``absmax / 8`` for ``w4a8_fp8`` int4), whereas ``QDQModule``
+    expects per-channel/per-group ``absmax`` for integer and ``w4a8_fp8``
+    formats (and step for plain FP8). Rescale back to ``absmax`` so ``QDQModule``
+    does not divide by ``qmax`` a second time.
     """
     if scale is None:
         return None
@@ -103,6 +104,31 @@ def _qdq_weight_scale(weight_quantizer, scale):
     if getattr(weight_quantizer, "is_w4a8_fp8", False):
         # Same clamp as Quantizer.fake_quant applies during training.
         scale = scale.clamp(1e-4, 1e4) * (weight_quantizer.qmax + 1)
+    elif (
+        getattr(weight_quantizer, "dtype", None) == "int"
+        and getattr(weight_quantizer, "is_sym", True)
+        and getattr(weight_quantizer, "qmax", None)
+    ):
+        scale = scale * weight_quantizer.qmax
+    return scale
+
+
+def _qdq_input_scale(act_quantizer, scale):
+    """Translate a QAT activation-quantizer scale into what ``QDQModule`` expects.
+
+    For static symmetric integer activations, QAT stores the step
+    (``absmax / qmax``), whereas ``QDQModule`` passes ``input_scale`` to
+    ``tensor_quant_dequant_int`` which expects ``absmax`` and divides by ``qmax``.
+    """
+    if scale is None:
+        return None
+    scale = scale.data.clone() if isinstance(scale, torch.nn.Parameter) else scale
+    if (
+        getattr(act_quantizer, "dtype", None) == "int"
+        and getattr(act_quantizer, "is_sym", True)
+        and getattr(act_quantizer, "qmax", None)
+    ):
+        scale = scale * act_quantizer.qmax
     return scale
 
 
@@ -552,7 +578,7 @@ class QAT:
                 if module.use_act_quant and hasattr(module, "act_quantizer"):
                     aq = module.act_quantizer
                     if getattr(aq, "scale", None) is not None:
-                        input_scale = aq.scale.data.clone()
+                        input_scale = _qdq_input_scale(aq, aq.scale)
                 qdq_module = QDQModule(
                     quant_algo=quant_algo,
                     weight=module.weight,
@@ -617,6 +643,11 @@ class QAT:
                         if hasattr(module, "weight_quantizer")
                         else None
                     )
+                    qdq_input_scale = (
+                        _qdq_input_scale(module.act_quantizer, input_scale)
+                        if input_scale is not None and hasattr(module, "act_quantizer")
+                        else input_scale
+                    )
                     qdq_module = QDQModule(
                         quant_algo=quant_algo,
                         weight=weight,
@@ -628,7 +659,7 @@ class QAT:
                             and hasattr(module.weight_quantizer, "group_size")
                             else 128
                         ),
-                        input_scale=input_scale,
+                        input_scale=qdq_input_scale,
                     )
                     for sub_name, p in qdq_module.named_parameters(recurse=False):
                         self._rank0_state_dict[_qualify_key(name, sub_name)] = p.detach().cpu()
