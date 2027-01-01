@@ -59,6 +59,7 @@ class AWQ:
         smooth_all_linears=False,
         merge_samples=False,
         low_memory=False,
+        diagnostic_reporter=None,
     ):
         """
         Args:
@@ -74,6 +75,7 @@ class AWQ:
         """
         super(AWQ, self).__init__()
         self.model = model
+        self.diagnostic_reporter = diagnostic_reporter
         self.modal_type = self.model.modal_type
         self.layers = self.model.get_quant_module()
         self.quant_bits = self.model.quant_config.quant_bit
@@ -262,11 +264,24 @@ class AWQ:
                 # Fix: Ensure all submodules are on the same device after apply_clip
                 layer = layer.to(dev)
 
-                for j in range(min(self.inps.shape[1], nsamples)):
+                block_name = getattr(self.model, "block_name", "model.layers")
+                layer_diag_name = f"{block_name}.{i}"
+                for j in range(min(self.inps.shape[0], nsamples)):
                     with torch.no_grad():
-                        outs[j, :, :] = layer(self.inps[j, :, :].unsqueeze(0), **layer_kwargs)[
-                            0
-                        ].squeeze(1)
+                        quant_out = (
+                            layer(self.inps[j, :, :].unsqueeze(0).to(dev), **layer_kwargs)[0]
+                            .squeeze(1)
+                            .to(self.inps.device)
+                        )
+                        if self.diagnostic_reporter is not None:
+                            self.diagnostic_reporter.update_layer_output(
+                                layer_diag_name,
+                                outs[j, :, :],
+                                quant_out.reshape(outs[j, :, :].shape),
+                            )
+                        outs[j, :, :] = quant_out
+                if self.diagnostic_reporter is not None:
+                    self.diagnostic_reporter.finalize_layer_output(layer_diag_name)
             layers[i] = layers[i].cpu()
             layer = layer.cpu()
             torch.cuda.empty_cache()
@@ -325,7 +340,7 @@ class AWQ:
         if self.modal_type in ["LLM", "VLM"]:
             self.model.tokenizer.save_pretrained(save_dir)
 
-    def _apply_quant(self, module, named_linears: Dict[str, nn.Linear]):
+    def _apply_quant(self, module, named_linears: Dict[str, nn.Linear], layer_prefix: str = ""):
         for name, linear_layer in named_linears.items():
             if "mlp.gate." in name:
                 continue
@@ -339,6 +354,12 @@ class AWQ:
                 # NOTE: small regression in perplexity if linear uses .cpu().float()
                 linear_layer = linear_layer.to(get_best_device()).half()
 
+            ref_weight = (
+                linear_layer.weight.data.detach().clone()
+                if self.diagnostic_reporter is not None
+                else None
+            )
+
             linear_layer.weight.data, scales, zeros = pseudo_quantize_tensor(
                 linear_layer.weight.data,
                 w_bit=self.quant_bits,
@@ -346,6 +367,16 @@ class AWQ:
                 q_group_size=self.group_size,
                 get_scale_zp=True,
             )
+
+            if self.diagnostic_reporter is not None:
+                full_name = f"{layer_prefix}.{name}" if layer_prefix else name
+                self.diagnostic_reporter.record_weight_error(
+                    full_name,
+                    ref_weight,
+                    linear_layer.weight.data,
+                    weight_scale=scales,
+                )
+                del ref_weight
 
             scales = scales.t().contiguous()
             if zeros is not None:
@@ -366,9 +397,10 @@ class AWQ:
             set_op_by_name(module, name, q_linear)
 
     def _convert_llm(self):
+        block_name = getattr(self.model, "block_name", "model.layers")
         for i in tqdm(range(len(self.layers)), desc="AWQ"):
             subset = find_layers(self.layers[i], layers=self.observer_layer_classes)
-            self._apply_quant(self.layers[i], subset)
+            self._apply_quant(self.layers[i], subset, layer_prefix=f"{block_name}.{i}")
 
     def convert(self):
         """

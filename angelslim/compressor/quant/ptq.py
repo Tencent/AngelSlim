@@ -17,6 +17,7 @@ import os
 import warnings
 
 import torch
+import torch.distributed as dist
 from safetensors.torch import load_file
 from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeTextExperts
 
@@ -27,7 +28,14 @@ from ...utils import (
 )
 from ..compressor_factory import CompressorFactory
 from ..transform import TransformFactory
-from .core import PTQHook
+from .core import (
+    PTQHook,
+    QuantDiagnosticReporter,
+    capture_ref_weight,
+    effective_scale_dicts,
+    merge_distributed_reports,
+    record_qdq_weight_error,
+)
 from .modules import AWQ, FP8, GPTQ, INT8, NVFP4, W4A8INT8, LeptoFP8, SmoothQuant
 
 __all__ = ["PTQ"]
@@ -49,6 +57,22 @@ class PTQ:
         self.quant_model.init_ptq(slim_config)
         self.absolute_model_path = slim_config["global_config"].absolute_model_path
         self.quant_algo = self.quant_model.quant_config.quant_algo
+
+        quant_config = self.quant_model.quant_config
+        raw_report_path = getattr(quant_config, "error_report_path", None)
+        if isinstance(raw_report_path, str):
+            raw_report_path = raw_report_path.strip() or None
+        diagnostics_enabled = bool(
+            getattr(quant_config, "quant_analyse", False) or raw_report_path
+        )
+        self.diagnostic_reporter = (
+            QuantDiagnosticReporter(
+                quant_algo=self.quant_algo,
+                report_path=raw_report_path,
+            )
+            if diagnostics_enabled
+            else None
+        )
 
         # init transform
         # TODO(gavinlee) will be deprecated, and move to transform, now only for smoothquant
@@ -80,12 +104,16 @@ class PTQ:
                 seq_length=max_seq_length,
                 hidden_size=hidden_size,
                 actorder=self.quant_model.quant_config.quant_algo_info.get("actorder", True),
+                diagnostic_reporter=self.diagnostic_reporter,
             )
         elif "w4a8i8" in self.quant_algo:
             max_seq_length = self.quant_model.quant_config.max_seq_length
             hidden_size = self.quant_model.quant_config.hidden_size
             self.w4a8i8 = W4A8INT8(
-                self.quant_model, seq_length=max_seq_length, hidden_size=hidden_size
+                self.quant_model,
+                seq_length=max_seq_length,
+                hidden_size=hidden_size,
+                diagnostic_reporter=self.diagnostic_reporter,
             )
         elif "awq" in self.quant_algo:
             max_seq_length = self.quant_model.quant_config.max_seq_length
@@ -99,6 +127,7 @@ class PTQ:
                 mse_range=self.quant_model.quant_config.quant_algo_info["mse_range"],
                 observer_layer_classes=self.quant_model.observer_layer_classes,
                 low_memory=self.quant_model.quant_config.low_memory,
+                diagnostic_reporter=self.diagnostic_reporter,
             )
         elif "fp8" in self.quant_algo:
             max_seq_length = self.quant_model.quant_config.max_seq_length
@@ -112,6 +141,7 @@ class PTQ:
                     hidden_size=hidden_size,
                     model_arch_type=model_arch_type,
                     low_memory=self.quant_model.quant_config.low_memory,
+                    diagnostic_reporter=self.diagnostic_reporter,
                 )
             else:
                 self.fp8 = FP8(
@@ -183,6 +213,29 @@ class PTQ:
         self.transform_runner.convert()
         print_info("convert model done.")
 
+    def _export_diagnostics(self, save_path: str):
+        if self.diagnostic_reporter is None:
+            return
+        eff_act_scales, eff_weight_scales = effective_scale_dicts(
+            self.quant_model, self.quant_algo
+        )
+        self.diagnostic_reporter.record_scale_analysis(eff_act_scales, eff_weight_scales)
+        # Gather rank-local diagnostics onto Rank 0 strictly BEFORE save_func.save()
+        # or gptq.save() can tear down the distributed process group.
+        is_writer = merge_distributed_reports(self.diagnostic_reporter)
+        err_box = [None]
+        if is_writer:
+            try:
+                report_file = self.diagnostic_reporter.export(save_path)
+                if report_file:
+                    print_info(f"Quantization error report saved to: {report_file}")
+            except Exception as exc:
+                err_box[0] = f"{type(exc).__name__}: {exc}"
+        if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
+            dist.broadcast_object_list(err_box, src=0)
+        if err_box[0] is not None:
+            raise OSError(f"Failed to export quantization error report: {err_box[0]}")
+
     def save(self, save_path: str):
         """
         Save PTQ scales or ckpt.
@@ -199,24 +252,27 @@ class PTQ:
             # more than one element (the int8_dynamic configs default to
             # `weight: "per-channel"`). `if tensor > 1.5` then raises
             # "Boolean value of Tensor with more than one value is ambiguous".
-            # torch.any() handles both shapes, and .max() keeps the message short
-            # instead of printing a whole per-channel tensor.
-            for k in self.quant_model.act_scales_dict.keys():
-                act_scales_data = self.quant_model.act_scales_dict[k].data
+            # Using effective float32 scales also avoids CPU float8_e4m3fn gt_cpu
+            # errors and unscaled NVFP4 level-1 code false positives.
+            eff_act_scales, eff_weight_scales = effective_scale_dicts(
+                self.quant_model, self.quant_algo
+            )
+            for k, act_scales_data in eff_act_scales.items():
                 if torch.any(act_scales_data > 1.5):
                     print_info(
                         f"[AngelSlim Warning] Act_scales {k}: "
                         f"The weight is too high:{act_scales_data.max().item()}. "
                         f"It is recommended to clip it to 1.5 "
                     )
-            for k in self.quant_model.weight_scales_dict.keys():
-                weight_scales_data = self.quant_model.weight_scales_dict[k].data
+            for k, weight_scales_data in eff_weight_scales.items():
                 if torch.any(weight_scales_data > 1.5):
                     print_info(
                         f"[AngelSlim Warning] Weight_scales {k}: "
                         f"The weight is too high:{weight_scales_data.max().item()}. "
                         f"It is recommended to clip it to 1.5 "
                     )
+
+        self._export_diagnostics(save_path)
 
         print_info("Start save PTQ ckpt to: {}".format(save_path))
         if "gptq" in self.quant_algo or "gptaq" in self.quant_algo:
@@ -382,11 +438,28 @@ class PTQ:
                 sub_layer = sub_layer.to("cpu")
             elif pack_on_gpu:
                 sub_layer = sub_layer.to(pack_device)
+
+            ref_weight = (
+                capture_ref_weight(sub_layer) if self.diagnostic_reporter is not None else None
+            )
+
             if "nvfp4" in self.quant_algo:
                 self.nvfp4.post_process(sub_layer, name)
                 qdq_module = self.quant_model.get_nvfp4_qdq_module(sub_layer, name)
             else:
                 qdq_module = self.quant_model.get_qdq_module(sub_layer, name)
+
+            if self.diagnostic_reporter is not None and ref_weight is not None:
+                record_qdq_weight_error(
+                    self.diagnostic_reporter,
+                    name,
+                    sub_layer,
+                    qdq_module,
+                    self.quant_model,
+                    self.quant_algo,
+                    ref_weight,
+                )
+                del ref_weight
 
             if pack_on_gpu:
                 qdq_module = qdq_module.to("cpu")

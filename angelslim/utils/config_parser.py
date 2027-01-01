@@ -253,6 +253,7 @@ class QuantizationConfig:
     mse_range: bool = field(default=False)
     ignore_layers: List[str] = field(default_factory=list)
     quant_analyse: bool = field(default=False)
+    error_report_path: Optional[str] = field(default=None)
     quant_vit: bool = field(default=False)
     quant_talker: bool = field(default=False)
     # DAQ-specific fields

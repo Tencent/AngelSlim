@@ -15,6 +15,13 @@
 import torch
 
 
+def _upcast_low_precision_float(tensor: torch.Tensor) -> torch.Tensor:
+    """Upcast non-FP32/FP64 floating tensors (FP16/BF16/FP8) to FP32."""
+    if tensor.is_floating_point() and tensor.dtype not in (torch.float32, torch.float64):
+        return tensor.float()
+    return tensor
+
+
 def mse_loss(y_pred: torch.Tensor, y_real: torch.Tensor, reduction: str = "mean") -> torch.Tensor:
     if y_pred.shape != y_real.shape:
         raise ValueError(
@@ -22,12 +29,10 @@ def mse_loss(y_pred: torch.Tensor, y_real: torch.Tensor, reduction: str = "mean"
             f"({y_pred.shape} and {y_real.shape})"
         )
 
-    # Upcast before squaring: a finite FP16 residual can overflow even
-    # when the mean over the whole activation is small.
-    if y_pred.dtype == torch.float16:
-        y_pred = y_pred.float()
-    if y_real.dtype == torch.float16:
-        y_real = y_real.float()
+    # Upcast low-precision floating dtypes (FP16/BF16/FP8) before squaring to
+    # avoid FP16/FP8 overflow and BF16 7-bit mantissa absorption in reductions.
+    y_pred = _upcast_low_precision_float(y_pred)
+    y_real = _upcast_low_precision_float(y_real)
     mse = (y_pred - y_real) ** 2
 
     if reduction == "mean":
@@ -77,10 +82,8 @@ def snr_loss(y_pred: torch.Tensor, y_real: torch.Tensor, reduction: str = "mean"
     y_real = y_real.flatten(start_dim=1)
 
     # Both the squares and the sums of signal and noise need the wider range.
-    if y_pred.dtype == torch.float16:
-        y_pred = y_pred.float()
-    if y_real.dtype == torch.float16:
-        y_real = y_real.float()
+    y_pred = _upcast_low_precision_float(y_pred)
+    y_real = _upcast_low_precision_float(y_real)
     noise_power = torch.pow(y_pred - y_real, 2).sum(dim=-1)
     signal_power = torch.pow(y_real, 2).sum(dim=-1)
     snr = (noise_power) / (signal_power + 1e-7)

@@ -63,9 +63,18 @@ SERVING_CONFIG_PATCH_MODEL_TYPES = ("hy_v3", "glm_moe_dsa")
 
 
 class GPTQ:
-    def __init__(self, model, seq_length=2048, hidden_size=2560, sym=True, actorder=True):
+    def __init__(
+        self,
+        model,
+        seq_length=2048,
+        hidden_size=2560,
+        sym=True,
+        actorder=True,
+        diagnostic_reporter=None,
+    ):
         super(GPTQ, self).__init__()
         self.model = model
+        self.diagnostic_reporter = diagnostic_reporter
         self.modal_type = self.model.modal_type
         self.layers = self.model.get_quant_module()
         self.layers_block_name = self.model.block_name
@@ -550,13 +559,15 @@ class GPTQ:
                 print_info(f"Quant {name} ,nsamples: {self.gptq[name].nsamples}...")
                 prev_names = self.get_actorder_prev_names(name, subset)
                 actorder = self.actorder and bool(prev_names)
+                quant_name = f"{self.layers_block_name}.{i}.{name}"
                 scale, zero, input_perm = self.gptq[name].fasterquant(
                     percdamp=self.percdamp,
                     group_size=self.group_size,
                     actorder=actorder,
                     sym=self.sym,
+                    diagnostic_reporter=self.diagnostic_reporter,
+                    layer_name=quant_name,
                 )
-                quant_name = f"{self.layers_block_name}.{i}.{name}"
                 if self.weight_format == "nvfp4":
                     # NVFP4 uses block_size=16 -> 8x more scale groups than
                     # int4 (gs=128). Keep the per-layer scales on CPU so they
@@ -581,9 +592,17 @@ class GPTQ:
                 )
                 self.gptq[name].free()
 
+            layer_diag_name = f"{self.layers_block_name}.{i}"
             for j in range(nsamples):
                 with torch.no_grad():
-                    outs[j] = self._forward_layer(layer, inps[j], layer_kwargs_list[j])
+                    quant_out = self._forward_layer(layer, inps[j], layer_kwargs_list[j])
+                    if self.diagnostic_reporter is not None:
+                        self.diagnostic_reporter.update_layer_output(
+                            layer_diag_name, outs[j], quant_out
+                        )
+                    outs[j] = quant_out
+            if self.diagnostic_reporter is not None:
+                self.diagnostic_reporter.finalize_layer_output(layer_diag_name)
 
             for name in self.gptq:
                 del self.gptq[name].layer

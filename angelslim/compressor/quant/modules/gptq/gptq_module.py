@@ -95,6 +95,8 @@ class GPTQModule:
         group_size=-1,
         actorder=True,
         sym=True,
+        diagnostic_reporter=None,
+        layer_name=None,
     ):
         w_weight = self.w.float()
 
@@ -213,23 +215,30 @@ class GPTQModule:
         target_weight = self.layer.weight.data
         if input_perm is not None:
             target_weight = target_weight[:, input_perm]
-        norm_loss = torch.norm(
-            q_weight.reshape(self.layer.weight.shape).type_as(target_weight) - target_weight
-        )
+        q_weight_cast = q_weight.reshape(self.layer.weight.shape).type_as(target_weight)
+        norm_loss = torch.norm(q_weight_cast - target_weight)
 
         all_norm_loss = [norm_loss]
 
         print_info(f" norm loss: {list(map(get_tensor_item, all_norm_loss))}")
-
-        self.layer.weight.data.copy_(
-            q_weight.reshape(self.layer.weight.shape).type_as(self.layer.weight.data)
-        )
 
         if scale == []:
             scale = weight_scale
             zero = torch.zeros_like(weight_scale)
         scale = torch.cat(scale, dim=1)
         zero = torch.cat(zero, dim=1)
+
+        if diagnostic_reporter is not None:
+            hessian_loss = torch.sum(losses).item() / self.nsamples if self.nsamples > 0 else 0.0
+            diagnostic_reporter.record_weight_error(
+                layer_name or "unknown",
+                target_weight,
+                q_weight_cast,
+                weight_scale=scale,
+                hessian_loss=hessian_loss,
+            )
+
+        self.layer.weight.data.copy_(q_weight_cast)
 
         if self.weight_format == "nvfp4":
             # ``scale`` currently holds the effective scale (block_e4m3 *
@@ -244,7 +253,7 @@ class GPTQModule:
             w_weight = w_weight.cpu()
             hessian = hessian.cpu()
             hinv = hinv.cpu()
-            del losses, q_weight, w_weight, hessian, hinv
+            del losses, q_weight, q_weight_cast, target_weight, w_weight, hessian, hinv
             self.w = self.w.cpu()
             del self.w
             if torch.cuda.is_available():
@@ -256,7 +265,7 @@ class GPTQModule:
         w_weight = w_weight.cpu()
         hessian = hessian.cpu()
         hinv = hinv.cpu()
-        del losses, q_weight, w_weight, hessian, hinv
+        del losses, q_weight, q_weight_cast, target_weight, w_weight, hessian, hinv
         self.w = self.w.cpu()
         del self.w
         if torch.cuda.is_available():

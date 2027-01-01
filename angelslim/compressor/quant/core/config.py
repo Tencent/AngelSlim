@@ -67,6 +67,11 @@ class QuantConfig:
         self.cpu_convert = quantization_args.cpu_convert
         self.save_name = quantization_args.save_name
         self.quant_talker = getattr(quantization_args, "quant_talker", False)
+        self.quant_analyse = bool(getattr(quantization_args, "quant_analyse", False))
+        raw_report_path = getattr(quantization_args, "error_report_path", None)
+        if isinstance(raw_report_path, str):
+            raw_report_path = raw_report_path.strip() or None
+        self.error_report_path = raw_report_path
 
         if global_config:
             self.max_seq_length = global_config.max_seq_length
@@ -110,7 +115,6 @@ class QuantConfig:
             if kv_cache_quant_method is not None:
                 self.quant_algo_info["c"] = f"fp8_{kv_cache_quant_method}"
             self.low_memory = config.quantization.low_memory
-            self.quant_analyse = config.quantization.quant_analyse
             self.quant_vit = config.quantization.quant_vit
         elif "w4a8i8" in self.quant_algo:
             group_size = quantization_args.quant_method["group_size"]
@@ -142,7 +146,6 @@ class QuantConfig:
             if kv_cache_quant_method is not None:
                 self.quant_algo_info["c"] = f"int8_{kv_cache_quant_method}"
             self.low_memory = config.quantization.low_memory
-            self.quant_analyse = config.quantization.quant_analyse
         elif "int4_awq" in self.quant_algo:
             self.act_observer = None
             self.weight_observer = None

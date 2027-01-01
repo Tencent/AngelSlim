@@ -71,6 +71,8 @@ class GPTAQModule:
         group_size=-1,
         actorder=True,
         sym=True,
+        diagnostic_reporter=None,
+        layer_name=None,
     ):
         w_weight = self.w.float()
 
@@ -181,40 +183,49 @@ class GPTAQModule:
 
             w_weight[:, i2:] -= err1.matmul(hinv[i1:i2, i2:]) - w1.matmul(P[i1:i2, i2:])
 
-        torch.cuda.synchronize()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
         print_info(f" duration: {(time.time() - tick)}")
         print_info(f" avg loss: {torch.sum(losses).item() / self.nsamples}")
 
         if actorder:
             q_weight = q_weight[:, invperm]
 
-        norm_loss = torch.norm(
-            q_weight.reshape(self.layer.weight.shape).type_as(self.layer.weight.data)
-            - self.layer.weight.data
-        )
+        q_weight_cast = q_weight.reshape(self.layer.weight.shape).type_as(self.layer.weight.data)
+        norm_loss = torch.norm(q_weight_cast - self.layer.weight.data)
         all_norm_loss = [norm_loss]
 
         print_info(" self.layer.weight: {}, {}".format(q_weight.shape, q_weight.sum()))
         print_info(f" norm loss: {list(map(get_tensor_item, all_norm_loss))}")
-
-        self.layer.weight.data.copy_(
-            q_weight.reshape(self.layer.weight.shape).type_as(self.layer.weight.data)
-        )
 
         if scale == []:
             scale = weight_scale
             zero = torch.zeros_like(weight_scale)
         scale = torch.cat(scale, dim=1)
         zero = torch.cat(zero, dim=1)
+
+        if diagnostic_reporter is not None:
+            hessian_loss = torch.sum(losses).item() / self.nsamples if self.nsamples > 0 else 0.0
+            diagnostic_reporter.record_weight_error(
+                layer_name or "unknown",
+                self.layer.weight.data,
+                q_weight_cast,
+                weight_scale=scale,
+                hessian_loss=hessian_loss,
+            )
+
+        self.layer.weight.data.copy_(q_weight_cast)
+
         losses = losses.cpu()
         q_weight = q_weight.cpu()
         w_weight = w_weight.cpu()
         hessian = hessian.cpu()
         hinv = hinv.cpu()
-        del losses, q_weight, w_weight, hessian, hinv, P
+        del losses, q_weight, q_weight_cast, w_weight, hessian, hinv, P
         self.w = self.w.cpu()
         del self.w
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         # q_weight is already back in the original column order, so unlike
         # GPTQModule there is no input permutation for the caller to fold into
         # the preceding layers.
@@ -224,4 +235,5 @@ class GPTAQModule:
         self.h = None
         self.w = None
         self.losses = None
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()

@@ -17,8 +17,16 @@ class W4A8INT8(GPTQ):
         hidden_size: int = 2560,
         sym: bool = True,
         actorder: bool = True,
+        diagnostic_reporter=None,
     ):
-        super().__init__(model, seq_length, hidden_size, sym, actorder)
+        super().__init__(
+            model,
+            seq_length,
+            hidden_size,
+            sym,
+            actorder,
+            diagnostic_reporter=diagnostic_reporter,
+        )
         self.dtype = torch.bfloat16
         self.quant_linear_cls = W4A8Int8QuantLinear
 
