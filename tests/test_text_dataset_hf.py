@@ -55,6 +55,25 @@ def test_sample_limit_counts_packed_blocks(load_text_dataset, num_samples, expec
     assert all(item["input_ids"].shape == (1, 2048) for item in dataset)
 
 
+def test_hf_packing_respects_a_smaller_sequence_limit(monkeypatch):
+    def rows():
+        yield {"text": "first"}
+        yield {"text": "second"}
+        raise AssertionError("read beyond two length-four blocks")
+
+    def tokenize(text):
+        ids = [1, 2, 3] if text == "first" else [4, 5, 6, 7, 8, 9]
+        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+
+    monkeypatch.setattr(text_dataset, "load_dataset", lambda *args: {"train": rows()})
+    dataset = text_dataset.TextDataset(
+        "offline-text-dataset", tokenize, max_length=4, num_samples=2
+    )
+    batch = next(iter(DataLoader(dataset, batch_size=2, collate_fn=BaseDataset.collate_fn)))
+    assert batch["input_ids"].tolist() == [[1, 2, 3, 4], [5, 6, 7, 8]]
+    assert batch["attention_mask"].shape == batch["labels"].shape == (2, 4)
+
+
 def test_sample_limit_stops_at_the_last_required_row(monkeypatch):
     def rows():
         yield {"text": "first"}

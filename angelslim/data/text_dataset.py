@@ -51,6 +51,10 @@ class TextDataset(BaseDataset):
             self._load_jsonl_data(data_path, num_samples)
 
     def _load_hf_dataset(self, data_path: str, num_samples: int, block_size: int = 2048):
+        # Retain the usual packing width for larger contexts, but never exceed
+        # a shorter sequence limit supplied by the data loader.
+        if self.max_length is not None and self.max_length > 0:
+            block_size = min(block_size, self.max_length)
         parts = data_path.split(",")
         dataset = load_dataset(*parts)["train"]
         concatenated = {}
