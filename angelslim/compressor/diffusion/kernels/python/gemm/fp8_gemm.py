@@ -19,7 +19,7 @@ import triton.language as tl
 # modified from https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/kernel.py
 fp8_gemm_configs = [
     triton.Config(
-        {"BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": block_n, "BLOCK_SIZE_K": 128},
+        {"BLOCK_SIZE_M": block_m, "BLOCK_SIZE_N": block_n},
         num_stages=num_stages,
         num_warps=8,
     )
@@ -29,7 +29,7 @@ fp8_gemm_configs = [
 ]
 
 
-@triton.autotune(configs=fp8_gemm_configs, key=["N", "K"])
+@triton.autotune(configs=fp8_gemm_configs, key=["N", "K", "BLOCK_SIZE_K"])
 @triton.jit
 def _fp8_gemm_triton_block_kernel(
     a_ptr,
@@ -87,6 +87,7 @@ def fp8_gemm_triton_block(
     b_s: torch.Tensor,
     out_dtype=torch.bfloat16,
     bias=None,
+    block_size: int = 128,
 ) -> torch.Tensor:
     """
     Perform a matrix multiplication using FP8 precision.
@@ -104,7 +105,7 @@ def fp8_gemm_triton_block(
             triton.cdiv(N, meta["BLOCK_SIZE_N"]),
         )
 
-    _fp8_gemm_triton_block_kernel[grid](a, b, c, a_s, b_s, M, N, K)
+    _fp8_gemm_triton_block_kernel[grid](a, b, c, a_s, b_s, M, N, K, BLOCK_SIZE_K=block_size)
 
     if bias is not None:
         c += bias

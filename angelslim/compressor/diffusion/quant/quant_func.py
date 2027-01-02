@@ -16,9 +16,10 @@ from typing import Optional, Tuple
 
 import torch
 
-from ..kernels.python.gemm import fp8_gemm_triton_block
+from ..kernels.python.gemm import fp8_gemm_torch_block, fp8_gemm_triton_block
 from ..kernels.python.quantizers import (
     fp8_per_block_quant_triton,
+    fp8_per_token_group_quant_torch,
     fp8_per_token_group_quant_triton,
 )
 from .utils import QuantType, _ensure_deep_gemm, _ensure_sgl_kernel
@@ -75,16 +76,24 @@ def fp8_per_token_group_quant(
     Returns:
         Tuple of (quantized_tensor, scale_tensor)
     """
-    # fp8_per_token_group_quant_triton is automatically selected based on
-    # backend availability (Triton vs PyTorch) via __init__.py
-    return fp8_per_token_group_quant_triton(
-        x,
-        group_size,
-        eps,
-        dtype,
-        column_major_scales,
-        scale_tma_aligned,
-    )
+    if x.is_cuda:
+        return fp8_per_token_group_quant_triton(
+            x,
+            group_size,
+            eps,
+            dtype,
+            column_major_scales,
+            scale_tma_aligned,
+        )
+    else:
+        return fp8_per_token_group_quant_torch(
+            x,
+            group_size,
+            eps,
+            dtype,
+            column_major_scales,
+            scale_tma_aligned,
+        )
 
 
 def fp8_per_channel_quant(weight: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -239,13 +248,13 @@ def fp8_gemm_torch_tensor_token(
     out_dtype: torch.dtype = torch.bfloat16,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    need_reshape = a.dim() == 3
+    need_reshape = a.dim() != 2
     if need_reshape:
-        batch_size = a.shape[0]
-        A_input = a.reshape(-1, a.shape[-1])
+        orig_prefix = a.shape[:-1]
+        A_input = a.reshape(-1, a.shape[-1]).contiguous()
     else:
-        batch_size = None
-        A_input = a
+        orig_prefix = None
+        A_input = a.contiguous()
 
     output = torch._scaled_mm(
         A_input,
@@ -260,7 +269,7 @@ def fp8_gemm_torch_tensor_token(
         output = output[0]
 
     if need_reshape:
-        output = output.reshape(batch_size, output.shape[0] // batch_size, output.shape[1])
+        output = output.reshape(*orig_prefix, output.shape[-1])
 
     return output
 
@@ -332,6 +341,7 @@ def fp8_gemm(
     native_fp8_support: bool = False,
     quant_type: str = QuantType.FP8_PER_TENSOR,
     origin_shape: Optional[Tuple[int, ...]] = None,
+    block_size: int = 128,
 ) -> torch.Tensor:
     """
     Unified GEMM function for FP8 quantization.
@@ -346,6 +356,7 @@ def fp8_gemm(
         native_fp8_support: Whether to use native FP8 kernels
         quant_type: Quantization type (QuantType enum values)
         origin_shape: Original shape for reshaping output
+        block_size: Block size for blockwise FP8 GEMM (default: 128)
 
     Returns:
         Output tensor after GEMM operation
@@ -370,8 +381,15 @@ def fp8_gemm(
             return fp8_gemm_deepgemm_block(A, A_scale, B, B_scale, out_dtype, bias, origin_shape)
     else:
         if quant_type == QuantType.FP8_PER_BLOCK:
-            # Use triton kernel for blockwise fp8 quantization
-            return fp8_gemm_triton_block(A, A_scale, B, B_scale, out_dtype, bias)
+            # Use triton kernel on CUDA, PyTorch fallback on CPU
+            if A.is_cuda:
+                return fp8_gemm_triton_block(
+                    A, A_scale, B, B_scale, out_dtype, bias, block_size=block_size
+                )
+            else:
+                return fp8_gemm_torch_block(
+                    A, A_scale, B, B_scale, out_dtype, bias, block_size=block_size
+                )
         elif quant_type == QuantType.FP8_PER_TENSOR:
             # Fall back to scaled linear for per-tensor fp8 without native fp8 kernel
             return torch.nn.functional.linear(

@@ -16,7 +16,6 @@ import torch
 
 from ..quant_func import (
     fp8_gemm,
-    fp8_per_block_quant,
     fp8_per_tensor_quant,
     fp8_per_token_group_quant,
     fp8_per_token_quant_sgl,
@@ -55,27 +54,33 @@ class FP8DynamicLinear(torch.nn.Module):
         if ori_dtype == torch.float32:
             x = x.to(torch.bfloat16)
 
+        origin_shape = x.shape
+
         if self.quant_type == "fp8-per-tensor":
-            origin_shape = None
             qinput, x_scale = fp8_per_tensor_quant(x)
         elif self.quant_type == "fp8-per-token":
-            origin_shape = None
-            x_2d = x.view(-1, x.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
             qinput, x_scale = fp8_per_token_group_quant(x_2d, x_2d.shape[-1])
         elif self.quant_type == "fp8-per-token-sgl" and self.native_fp8_support:
-            origin_shape = x.shape
-            x_2d = x.view(-1, x.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
             qinput, x_scale = fp8_per_token_quant_sgl(x_2d)
         elif self.quant_type == "fp8-per-block" and self.native_fp8_support:
-            origin_shape = x.shape
-            x = x.view(-1, x.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
             qinput, x_scale = fp8_per_token_group_quant(
-                x, group_size=128, column_major_scales=True, scale_tma_aligned=True
+                x_2d,
+                group_size=self.block_size,
+                column_major_scales=True,
+                scale_tma_aligned=True,
             )
         elif self.quant_type == "fp8-per-block" and not self.native_fp8_support:
-            origin_shape = x.shape
-            x_2d = x.view(-1, x.shape[-1])
-            qinput, x_scale = fp8_per_block_quant(x_2d, block_size=128)
+            x_2d = x.reshape(-1, x.shape[-1]).contiguous()
+            pad_k = (-x_2d.shape[-1]) % self.block_size
+            if pad_k > 0:
+                x_padded = torch.nn.functional.pad(x_2d, (0, pad_k))
+                qinput, x_scale = fp8_per_token_group_quant(x_padded, group_size=self.block_size)
+                qinput = qinput[:, : x_2d.shape[-1]].contiguous()
+            else:
+                qinput, x_scale = fp8_per_token_group_quant(x_2d, group_size=self.block_size)
         else:
             raise ValueError(f"Invalid quant_type: {self.quant_type}")
 
@@ -89,25 +94,11 @@ class FP8DynamicLinear(torch.nn.Module):
             native_fp8_support=self.native_fp8_support,
             quant_type=self.quant_type,
             origin_shape=origin_shape,
+            block_size=self.block_size,
         )
 
-        if (
-            self.quant_type in ["fp8-per-token", "fp8-per-token-sgl"]
-            and x.dim() == 3
-            and output.dim() == 2
-        ):
-            output = output.unsqueeze(0)
-
-        # Restore original shape for fp8-per-block with native_fp8_support=False
-        # (native_fp8_support=True case is handled in fp8_gemm_deepgemm_block)
-        if (
-            self.quant_type == "fp8-per-block"
-            and not self.native_fp8_support
-            and origin_shape is not None
-            and len(origin_shape) == 3
-            and output.dim() == 2
-        ):
-            output = output.view(origin_shape[0], origin_shape[1], -1)
+        if output.shape[:-1] != origin_shape[:-1]:
+            output = output.reshape(*origin_shape[:-1], output.shape[-1])
 
         return output
 
